@@ -13,7 +13,7 @@
 // limitations under the License.
 
 pub mod bitset;
-pub mod collation;
+pub mod cast_safety;
 pub mod evaluator;
 pub mod index;
 pub mod mapped;
@@ -74,9 +74,29 @@ pub enum LogicalType {
     Decimal(Option<u8>, Option<u8>),
     Tuple(Vec<LogicalType>),
     Varbinary(Option<u32>),
+    /// Only valid as a function parameter type: accepts an argument of any type,
+    /// which is passed to the function without a cast.
+    Any,
 }
 
 impl LogicalType {
+    pub(crate) fn from_key_types(
+        mut key_types: impl ExactSizeIterator<Item = Result<Self, DatabaseError>>,
+    ) -> Result<Self, DatabaseError> {
+        if key_types.len() == 1 {
+            key_types.next().ok_or(DatabaseError::InvalidIndex)?
+        } else {
+            key_types.collect::<Result<_, _>>().map(Self::Tuple)
+        }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[Self] {
+        match self {
+            Self::Tuple(types) => types,
+            ty => std::slice::from_ref(ty),
+        }
+    }
+
     pub fn type_trans<T: 'static>() -> Option<LogicalType> {
         let type_id = TypeId::of::<T>();
 
@@ -153,7 +173,7 @@ impl LogicalType {
             LogicalType::DateTime => Some(8),
             LogicalType::Time(_) => Some(4),
             LogicalType::TimeStamp(_, _) => Some(8),
-            LogicalType::Tuple(_) => unreachable!(),
+            LogicalType::Tuple(_) | LogicalType::Any => unreachable!(),
         }
     }
 
@@ -230,23 +250,14 @@ impl LogicalType {
         )
     }
 
-    pub fn is_integer(&self) -> bool {
-        self.is_signed_numeric() || self.is_unsigned_numeric()
-    }
-
-    /// The largest value an integer type holds; `None` for other types.
-    pub fn integer_max(&self) -> Option<i128> {
-        Some(match self {
-            LogicalType::Tinyint => i8::MAX as i128,
-            LogicalType::UTinyint => u8::MAX as i128,
-            LogicalType::Smallint => i16::MAX as i128,
-            LogicalType::USmallint => u16::MAX as i128,
-            LogicalType::Integer => i32::MAX as i128,
-            LogicalType::UInteger => u32::MAX as i128,
-            LogicalType::Bigint => i64::MAX as i128,
-            LogicalType::UBigint => u64::MAX as i128,
-            _ => return None,
-        })
+    /// Widens an unsigned type to a signed type for negation.
+    pub fn unsigned_negation_type(&self) -> Option<LogicalType> {
+        match self {
+            LogicalType::UTinyint => Some(LogicalType::Smallint),
+            LogicalType::USmallint => Some(LogicalType::Integer),
+            LogicalType::UInteger | LogicalType::UBigint => Some(LogicalType::Bigint),
+            _ => None,
+        }
     }
 
     pub fn is_floating_point_numeric(&self) -> bool {
@@ -277,31 +288,8 @@ impl LogicalType {
             }
             _ => {}
         }
-        if matches!(
-            (left, right),
-            (
-                LogicalType::Boolean,
-                LogicalType::Char(_, _) | LogicalType::Varchar(_, _)
-            ) | (
-                LogicalType::Char(_, _) | LogicalType::Varchar(_, _),
-                LogicalType::Boolean
-            )
-        ) {
-            return Ok(Cow::Owned(LogicalType::Varchar(
-                None,
-                CharLengthUnits::Characters,
-            )));
-        }
         if left.is_numeric() && right.is_numeric() {
             return LogicalType::combine_numeric_types(left, right);
-        }
-        // A boolean mixed with a number (COALESCE, CASE, UNION, `b + 1`) takes the
-        // numeric type; booleans cast to it as 0/1.
-        if matches!(left, LogicalType::Boolean) && right.is_numeric() {
-            return Ok(Cow::Borrowed(right));
-        }
-        if left.is_numeric() && matches!(right, LogicalType::Boolean) {
-            return Ok(Cow::Borrowed(left));
         }
         #[cfg(feature = "time")]
         {
@@ -354,41 +342,17 @@ impl LogicalType {
         Err(DatabaseError::Incomparable(left.clone(), right.clone()))
     }
 
-    pub fn comparison_type<'a>(
-        left: &'a LogicalType,
-        right: &'a LogicalType,
-    ) -> Result<Cow<'a, LogicalType>, DatabaseError> {
-        if let Some(dialect) = crate::dialect::state::active() {
-            if let Some(ty) = dialect.comparison_type(left, right) {
-                return Ok(Cow::Owned(ty));
-            }
-        }
-        if left.is_signed_numeric() && right.is_unsigned_numeric()
-            || left.is_unsigned_numeric() && right.is_signed_numeric()
-        {
-            let combined = LogicalType::combine_numeric_types(left, right)?;
-            // BIGINT vs BIGINT UNSIGNED would widen to DOUBLE and lose precision
-            // above 2^53; compare exactly as DECIMAL(20, 0) instead.
-            #[cfg(feature = "decimal")]
-            if matches!(combined.as_ref(), LogicalType::Double) {
-                return Ok(Cow::Owned(LogicalType::Decimal(Some(20), Some(0))));
-            }
-            return Ok(combined);
-        }
-        LogicalType::max_logical_type(left, right)
-    }
-
-    pub fn combine_numeric_types<'a>(
+    fn combine_numeric_types<'a>(
         left: &'a LogicalType,
         right: &'a LogicalType,
     ) -> Result<Cow<'a, LogicalType>, DatabaseError> {
         if left == right {
             return Ok(Cow::Borrowed(left));
         }
-        if left.is_unsigned_numeric() && right.is_signed_numeric() {
+        if left.is_signed_numeric() && right.is_unsigned_numeric() {
             // this method is symmetric
-            // arrange it so the left type is the signed one, which is what the
-            // signed/unsigned upcast arms below match on
+            // arrange it so the left type is smaller
+            // to limit the number of options we need to check
             return LogicalType::combine_numeric_types(right, left);
         }
 
@@ -431,6 +395,45 @@ impl LogicalType {
             }
             _ => Err(DatabaseError::Incomparable(left.clone(), right.clone())),
         }
+    }
+
+    pub(crate) fn unbounded(&self) -> Option<Cow<'_, LogicalType>> {
+        let owned = |ty: LogicalType| Some(Cow::Owned(ty));
+        match self {
+            LogicalType::SqlNull
+            | LogicalType::Boolean
+            | LogicalType::Tinyint
+            | LogicalType::UTinyint
+            | LogicalType::Smallint
+            | LogicalType::USmallint
+            | LogicalType::Integer
+            | LogicalType::UInteger
+            | LogicalType::Bigint
+            | LogicalType::UBigint
+            | LogicalType::Float
+            | LogicalType::Double
+            | LogicalType::Date
+            | LogicalType::DateTime
+            | LogicalType::Tuple(_)
+            | LogicalType::Varchar(None, CharLengthUnits::Characters)
+            | LogicalType::Varbinary(None)
+            | LogicalType::Time(None)
+            | LogicalType::TimeStamp(None, _)
+            | LogicalType::Decimal(None, None)
+            | LogicalType::Any => Some(Cow::Borrowed(self)),
+            LogicalType::Char(..) => None,
+            LogicalType::Varchar(..) => {
+                owned(LogicalType::Varchar(None, CharLengthUnits::Characters))
+            }
+            LogicalType::Varbinary(Some(_)) => owned(LogicalType::Varbinary(None)),
+            LogicalType::Time(Some(_)) => owned(LogicalType::Time(None)),
+            LogicalType::TimeStamp(Some(_), zone) => owned(LogicalType::TimeStamp(None, *zone)),
+            LogicalType::Decimal(..) => owned(LogicalType::Decimal(None, None)),
+        }
+    }
+
+    pub(crate) fn is_unbounded(&self) -> bool {
+        self.unbounded().is_some_and(|ty| ty.as_ref() == self)
     }
 
     pub fn can_implicit_cast(from: &LogicalType, to: &LogicalType) -> bool {
@@ -504,7 +507,8 @@ impl LogicalType {
             ),
             LogicalType::Float => matches!(to, LogicalType::Double | LogicalType::Decimal(_, _)),
             LogicalType::Double => matches!(to, LogicalType::Decimal(_, _)),
-            LogicalType::Char(..) => false,
+            // CHAR does not keep trailing spaces, so any CHAR fits an unbounded VARCHAR.
+            LogicalType::Char(..) => matches!(to, LogicalType::Varchar(None, _)),
             LogicalType::Varchar(..) | LogicalType::Varbinary(..) => false,
             LogicalType::Date => matches!(
                 to,
@@ -520,7 +524,7 @@ impl LogicalType {
             LogicalType::Time(..) => {
                 matches!(to, LogicalType::Varchar(..) | LogicalType::Char(..))
             }
-            LogicalType::Decimal(_, _) | LogicalType::Tuple(_) => false,
+            LogicalType::Decimal(_, _) | LogicalType::Tuple(_) | LogicalType::Any => false,
         }
     }
 }
@@ -564,6 +568,7 @@ impl std::fmt::Display for LogicalType {
                 }
                 write!(f, ")")?
             }
+            LogicalType::Any => write!(f, "Any")?,
         }
 
         Ok(())
@@ -849,42 +854,18 @@ pub(crate) mod test {
                 &expected
             );
         }
-        for (left, right, expected) in [
-            (
-                LogicalType::Bigint,
-                LogicalType::UBigint,
-                LogicalType::Double,
-            ),
-            (
-                LogicalType::Integer,
-                LogicalType::UInteger,
-                LogicalType::Bigint,
-            ),
-            (
-                LogicalType::Smallint,
-                LogicalType::USmallint,
-                LogicalType::Integer,
-            ),
-            (
-                LogicalType::Tinyint,
-                LogicalType::UTinyint,
-                LogicalType::Smallint,
-            ),
-            (
-                LogicalType::Tinyint,
-                LogicalType::UInteger,
-                LogicalType::Bigint,
-            ),
-        ] {
-            assert_eq!(
-                LogicalType::max_logical_type(&left, &right)?.as_ref(),
-                &expected
-            );
-            assert_eq!(
-                LogicalType::max_logical_type(&right, &left)?.as_ref(),
-                &expected
-            );
-        }
+        assert!(matches!(
+            LogicalType::max_logical_type(&LogicalType::Bigint, &LogicalType::UBigint),
+            Err(DatabaseError::Incomparable(..))
+        ));
+        assert!(matches!(
+            LogicalType::max_logical_type(&LogicalType::Integer, &LogicalType::UInteger),
+            Err(DatabaseError::Incomparable(..))
+        ));
+        assert!(matches!(
+            LogicalType::max_logical_type(&LogicalType::Tinyint, &LogicalType::UTinyint),
+            Err(DatabaseError::Incomparable(..))
+        ));
 
         assert_eq!(
             LogicalType::combine_numeric_types(&LogicalType::Bigint, &LogicalType::Boolean)?
@@ -994,6 +975,10 @@ pub(crate) mod test {
                 LogicalType::Time(None),
                 LogicalType::Char(8, CharLengthUnits::Characters),
             ),
+            (
+                LogicalType::Char(1, CharLengthUnits::Characters),
+                LogicalType::Varchar(None, CharLengthUnits::Characters),
+            ),
         ];
         for (from, to) in castable {
             assert!(LogicalType::can_implicit_cast(&from, &to), "{from} -> {to}");
@@ -1006,8 +991,8 @@ pub(crate) mod test {
             (LogicalType::Smallint, LogicalType::USmallint),
             (LogicalType::USmallint, LogicalType::Smallint),
             (
-                LogicalType::Char(1, CharLengthUnits::Characters),
-                LogicalType::Varchar(None, CharLengthUnits::Characters),
+                LogicalType::Char(5, CharLengthUnits::Characters),
+                LogicalType::Varchar(Some(3), CharLengthUnits::Characters),
             ),
             (
                 LogicalType::Varchar(None, CharLengthUnits::Characters),
@@ -1144,30 +1129,6 @@ pub(crate) mod test {
         fn_assert(&mut cursor, LogicalType::Decimal(None, Some(2)))?;
         fn_assert(&mut cursor, LogicalType::Decimal(None, None))?;
         fn_assert(&mut cursor, LogicalType::Tuple(vec![LogicalType::Integer]))?;
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_comparison_type() -> Result<(), DatabaseError> {
-        let integer = LogicalType::Integer;
-        let uinteger = LogicalType::UInteger;
-        let bigint = LogicalType::Bigint;
-
-        assert_eq!(
-            LogicalType::comparison_type(&integer, &uinteger)?.as_ref(),
-            &LogicalType::Bigint
-        );
-        assert_eq!(
-            LogicalType::comparison_type(&uinteger, &integer)?.as_ref(),
-            &LogicalType::Bigint
-        );
-        // u64 vs i64 must not lose precision through Double.
-        #[cfg(feature = "decimal")]
-        assert_eq!(
-            LogicalType::comparison_type(&bigint, &LogicalType::UBigint)?.as_ref(),
-            &LogicalType::Decimal(Some(20), Some(0))
-        );
 
         Ok(())
     }

@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{Binder, QueryBindStep};
-use crate::catalog::ColumnRef;
+use super::{Binder, QueryBindStep, Source};
+use crate::catalog::{ColumnRef, ColumnRelation, TableId};
 use crate::errors::DatabaseError;
 use crate::expression::visitor::{walk_expr, ExprVisitor};
 use crate::expression::visitor_mut::{walk_mut_expr, ExprVisitorMut};
@@ -49,33 +49,41 @@ impl ExprVisitor<dyn MetaArena + '_> for AggregateCallCollector<'_> {
     }
 }
 
-/// Collects the column references of `expr`, outside aggregate calls, that belong to a source
-/// whose whole primary key is grouped and are not yet GROUP BY expressions.
-struct FunctionalColumnCollector<'a> {
-    functional_columns: &'a [ColumnRef],
-    group_by_exprs: &'a [ExprRef],
-    dependent_exprs: Vec<ExprRef>,
+fn is_key_dependent(
+    mut keyed_tables: impl Iterator<Item = TableId>,
+    column: ColumnRef,
+    arena: &(impl MetaArena + ?Sized),
+) -> bool {
+    match arena.column(column).summary().relation {
+        ColumnRelation::Table { table_id, .. } => keyed_tables.any(|keyed| keyed == table_id),
+        _ => false,
+    }
 }
 
-impl ExprVisitor<dyn MetaArena + '_> for FunctionalColumnCollector<'_> {
+struct KeyDependentColumnCollector<'a, K> {
+    keyed_tables: K,
+    group_by_exprs: &'a [ExprRef],
+    columns: Vec<ExprRef>,
+}
+
+impl<K: Iterator<Item = TableId> + Clone> ExprVisitor<dyn MetaArena + '_>
+    for KeyDependentColumnCollector<'_, K>
+{
     fn visit(&mut self, expr: ExprRef, arena: &(dyn MetaArena + '_)) -> Result<(), DatabaseError> {
         match arena.expression(expr) {
             ScalarExpression::AggCall { .. } => Ok(()),
             ScalarExpression::ColumnRef { column, .. } => {
-                let column = *column;
-                let is_functional = self
-                    .functional_columns
-                    .iter()
-                    .any(|functional| arena.same_column(*functional, column));
-                let is_new = |exprs: &[ExprRef]| {
-                    !exprs.iter().any(|group_expr| {
-                        group_expr
-                            .unpack_alias(arena)
-                            .eq_ignore_colref_pos(expr, arena)
-                    })
-                };
-                if is_functional && is_new(self.group_by_exprs) && is_new(&self.dependent_exprs) {
-                    self.dependent_exprs.push(expr);
+                let grouped =
+                    self.group_by_exprs
+                        .iter()
+                        .chain(self.columns.iter())
+                        .any(|grouped| {
+                            grouped
+                                .unpack_alias(arena)
+                                .eq_ignore_colref_pos(expr, arena)
+                        });
+                if !grouped && is_key_dependent(self.keyed_tables.clone(), *column, arena) {
+                    self.columns.push(expr);
                 }
                 Ok(())
             }
@@ -85,116 +93,7 @@ impl ExprVisitor<dyn MetaArena + '_> for FunctionalColumnCollector<'_> {
     }
 }
 
-/// Rejects a column of the query's own sources that is used outside an aggregate call and is
-/// not a GROUP BY expression. Outer-query columns are constants here and are allowed.
-struct UngroupedColumnValidator<'a> {
-    group_by_exprs: &'a [ExprRef],
-    local_columns: &'a [crate::catalog::ColumnRef],
-}
-
-impl ExprVisitor<dyn MetaArena + '_> for UngroupedColumnValidator<'_> {
-    fn visit(&mut self, expr: ExprRef, arena: &(dyn MetaArena + '_)) -> Result<(), DatabaseError> {
-        let grouped = self.group_by_exprs.iter().any(|group_expr| {
-            group_expr.eq_ignore_colref_pos(expr, arena)
-                || group_expr
-                    .unpack_alias(arena)
-                    .eq_ignore_colref_pos(expr.unpack_alias(arena), arena)
-        });
-        if grouped {
-            return Ok(());
-        }
-        match arena.expression(expr) {
-            ScalarExpression::AggCall { .. } => Ok(()),
-            ScalarExpression::ColumnRef { column, .. } => {
-                let column = *column;
-                if self
-                    .local_columns
-                    .iter()
-                    .any(|local| arena.same_column(*local, column))
-                {
-                    Err(DatabaseError::AggMiss(format!(
-                        "`{}` must appear in the GROUP BY clause or be used in an aggregate function",
-                        expr.output_name(arena)
-                    )))
-                } else {
-                    Ok(())
-                }
-            }
-            ScalarExpression::Empty | ScalarExpression::TableFunction(_) => Ok(()),
-            _ => walk_expr(self, expr, arena),
-        }
-    }
-}
-
-/// Rejects, as MySQL's ONLY_FULL_GROUP_BY does, a column of the query's own sources used
-/// outside aggregate calls in an expression that is not a GROUP BY expression, unless it is
-/// functionally dependent on the GROUP BY list.
-struct GroupedExprValidator<'a> {
-    group_by_exprs: &'a [ExprRef],
-    functional_columns: &'a [ColumnRef],
-    local_columns: &'a [ColumnRef],
-    position: usize,
-    clause: &'a str,
-}
-
-impl ExprVisitor<dyn MetaArena + '_> for GroupedExprValidator<'_> {
-    fn visit(&mut self, expr: ExprRef, arena: &(dyn MetaArena + '_)) -> Result<(), DatabaseError> {
-        let grouped = self.group_by_exprs.iter().any(|group_expr| {
-            group_expr.eq_ignore_colref_pos(expr, arena)
-                || group_expr
-                    .unpack_alias(arena)
-                    .eq_ignore_colref_pos(expr.unpack_alias(arena), arena)
-        });
-        if grouped {
-            return Ok(());
-        }
-        match arena.expression(expr) {
-            ScalarExpression::AggCall { .. } => Ok(()),
-            ScalarExpression::ColumnRef { column, .. } => {
-                let column = *column;
-                let same = |columns: &[ColumnRef]| {
-                    columns
-                        .iter()
-                        .any(|candidate| arena.same_column(*candidate, column))
-                };
-                if same(self.local_columns) && !same(self.functional_columns) {
-                    Err(DatabaseError::AggMiss(format!(
-                        "Expression #{} of {} is not in GROUP BY clause and contains nonaggregated column '{}' which is not functionally dependent on columns in GROUP BY clause",
-                        self.position,
-                        self.clause,
-                        expr.output_name(arena)
-                    )))
-                } else {
-                    Ok(())
-                }
-            }
-            ScalarExpression::Empty | ScalarExpression::TableFunction(_) => Ok(()),
-            _ => walk_expr(self, expr, arena),
-        }
-    }
-}
-
 impl<T: StorageTransaction, A: AsRef<[(usize, LogicalType)]>> Binder<'_, '_, T, A> {
-    /// An aggregate query without GROUP BY has one group, the whole input, so like a grouped
-    /// query it may only output aggregates and expressions over them. A bare column such as
-    /// `a` in `SELECT a, MAX(c) FROM t` names no single value, and is rejected as the
-    /// GROUP BY check rejects it.
-    pub(crate) fn validate_ungrouped_aggregate_exprs<'e>(
-        &self,
-        exprs: impl IntoIterator<Item = &'e ExprRef>,
-        arena: &PlanArena<'_>,
-    ) -> Result<(), DatabaseError> {
-        let local_columns = self.local_columns();
-        let mut validator = UngroupedColumnValidator {
-            group_by_exprs: &self.context.group_by_exprs,
-            local_columns: &local_columns,
-        };
-        for expr in exprs {
-            validator.visit(*expr, arena)?;
-        }
-        Ok(())
-    }
-
     pub fn bind_aggregate(
         &mut self,
         children: LogicalPlan,
@@ -225,88 +124,64 @@ impl<T: StorageTransaction, A: AsRef<[(usize, LogicalType)]>> Binder<'_, '_, T, 
     pub fn extract_group_by_aggregate_exprs(
         &mut self,
         select_list: &mut [ExprRef],
-        mut group_by_exprs: Vec<ExprRef>,
+        group_by_exprs: Vec<ExprRef>,
         arena: &mut PlanArena<'_>,
     ) -> Result<(), DatabaseError> {
-        self.context.functional_columns =
-            self.functionally_determined_columns(select_list, &group_by_exprs, arena);
-
-        for expr in group_by_exprs.iter_mut() {
+        for expr in group_by_exprs.iter() {
             self.visit_group_by_expr(select_list, *expr, arena)?;
         }
-        self.validate_grouped_select_list(select_list, arena)?;
-        for expr in select_list.iter() {
-            self.append_functional_group_by_exprs(*expr, arena)?;
-        }
-        Ok(())
+        let keyed_tables = self.grouped_key_tables(arena);
+        self.validate_groupby_illegal_column(select_list, &group_by_exprs, keyed_tables, arena)
     }
 
-    /// The columns functionally dependent on the GROUP BY list (SQL:2003 feature T301): every
-    /// column of a stored table source, per alias, whose primary-key columns are all grouped.
-    fn functionally_determined_columns(
-        &self,
-        select_list: &[ExprRef],
-        group_by_exprs: &[ExprRef],
-        arena: &PlanArena<'_>,
-    ) -> Vec<ColumnRef> {
-        let grouped_columns = group_by_exprs
-            .iter()
-            .filter_map(|expr| {
-                let expr = match arena.expression(*expr) {
-                    ScalarExpression::Alias { alias, .. } => select_list
-                        .iter()
-                        .find(|item| {
-                            matches!(
-                                arena.expression(**item),
-                                ScalarExpression::Alias { alias: inner, .. } if inner == alias
-                            )
-                        })
-                        .copied()
-                        .unwrap_or(*expr),
-                    _ => *expr,
-                };
-                match arena.expression(expr.unpack_alias(arena)) {
-                    ScalarExpression::ColumnRef { column, .. } => Some(*column),
-                    _ => None,
-                }
+    fn grouped_key_tables<'s>(
+        &'s self,
+        arena: &'s PlanArena<'_>,
+    ) -> impl Iterator<Item = TableId> + Clone + 's {
+        let group_by_exprs = &self.context.group_by_exprs;
+        let is_grouped = move |key: ColumnRef| {
+            group_by_exprs.iter().any(|expr| {
+                matches!(
+                    arena.expression(expr.unpack_alias(arena)),
+                    ScalarExpression::ColumnRef { column, .. } if arena.same_column(*column, key)
+                )
             })
-            .collect::<Vec<_>>();
-        let mut functional_columns = Vec::new();
-        for bound_source in &self.context.bind_table[self.context.source_scope_start..] {
-            if bound_source.primary_key.is_empty() {
-                continue;
-            }
-            let key_grouped = bound_source.primary_key.iter().all(|key| {
-                grouped_columns
-                    .iter()
-                    .any(|grouped| arena.same_column(*key, *grouped))
-            });
-            if key_grouped {
-                functional_columns.extend_from_slice(bound_source.source.schema());
-            }
-        }
-        functional_columns
+        };
+        self.context.bind_table[self.context.source_scope_start..]
+            .iter()
+            .filter_map(move |bound| match bound.source {
+                Source::Table(table)
+                    if !table.primary_keys().is_empty()
+                        && table.primary_keys().iter().all(|(_, key)| is_grouped(*key)) =>
+                {
+                    Some(table.id())
+                }
+                _ => None,
+            })
     }
 
-    /// Appends the functionally dependent columns `expr` references to the GROUP BY list. They
-    /// do not change the groups, and let the aggregate output them like any grouped column.
-    fn append_functional_group_by_exprs(
+    pub(crate) fn append_key_dependent_group_by_exprs<'c>(
         &mut self,
-        expr: ExprRef,
+        exprs: impl IntoIterator<Item = &'c ExprRef>,
         arena: &mut PlanArena<'_>,
     ) -> Result<(), DatabaseError> {
-        if self.context.functional_columns.is_empty() {
+        if self.context.group_by_exprs.is_empty() {
             return Ok(());
         }
-        let mut collector = FunctionalColumnCollector {
-            functional_columns: &self.context.functional_columns,
-            group_by_exprs: &self.context.group_by_exprs,
-            dependent_exprs: Vec::new(),
+        let columns = {
+            let mut collector = KeyDependentColumnCollector {
+                keyed_tables: self.grouped_key_tables(arena),
+                group_by_exprs: &self.context.group_by_exprs,
+                columns: Vec::new(),
+            };
+            exprs
+                .into_iter()
+                .try_for_each(|expr| collector.visit(*expr, arena))?;
+            collector.columns
         };
-        collector.visit(expr, arena)?;
-        for dependent_expr in collector.dependent_exprs {
-            let group_expr = dependent_expr.clone_expression(arena)?;
-            self.context.group_by_exprs.push(group_expr);
+        for column in columns {
+            let column = column.clone_expression(arena)?;
+            self.context.group_by_exprs.push(column);
         }
         Ok(())
     }
@@ -324,27 +199,13 @@ impl<T: StorageTransaction, A: AsRef<[(usize, LogicalType)]>> Binder<'_, '_, T, 
     {
         if let Some(having) = having.as_mut() {
             self.collect_aggregate_calls(*having, arena)?;
-            self.append_functional_group_by_exprs(*having, arena)?;
-            self.validate_having_orderby(*having, arena)?;
         }
         let mut return_orderby = None;
         if let Some(orderby) = orderby {
             let mut fields = Vec::new();
-            let local_columns = self.local_columns();
-            for (i, orderby) in orderby.into_iter().enumerate() {
+            for orderby in orderby {
                 let field = bind_sort_field(self, orderby, arena)?;
                 self.collect_aggregate_calls(field.expr, arena)?;
-                self.append_functional_group_by_exprs(field.expr, arena)?;
-                if !self.context.group_by_exprs.is_empty() {
-                    GroupedExprValidator {
-                        group_by_exprs: &self.context.group_by_exprs,
-                        functional_columns: &self.context.functional_columns,
-                        local_columns: &local_columns,
-                        position: i + 1,
-                        clause: "ORDER BY clause",
-                    }
-                    .visit(field.expr, arena)?;
-                }
                 fields.push(field);
             }
             return_orderby = Some(fields);
@@ -393,41 +254,87 @@ impl<T: StorageTransaction, A: AsRef<[(usize, LogicalType)]>> Binder<'_, '_, T, 
         .visit(expr, arena)
     }
 
-    /// The columns of the query's own sources (outer-query columns are constants here).
-    fn local_columns(&self) -> Vec<ColumnRef> {
-        self.context.bind_table[self.context.source_scope_start..]
-            .iter()
-            .flat_map(|bound_source| bound_source.source.schema().iter().copied())
-            .collect()
-    }
-
-    /// Under GROUP BY every select item must be computable per group: a GROUP BY expression,
-    /// an expression over GROUP BY expressions, aggregates, constants, columns functionally
-    /// dependent on the GROUP BY list, or outer-query columns.
-    /// e.g. `SELECT a, COUNT(b) FROM t GROUP BY a`, `SELECT a * 2 FROM t GROUP BY a` and
-    ///      `SELECT COUNT(*) FROM t GROUP BY a` are fine; `SELECT a, b FROM t GROUP BY a` and
-    ///      `SELECT a FROM t GROUP BY a + 1` are errors.
-    fn validate_grouped_select_list(
-        &mut self,
+    /// Validate select exprs must appear in the GROUP BY clause or be used in
+    /// an aggregate function.
+    /// e.g. SELECT a,count(b) FROM t GROUP BY a. it's ok.
+    ///      SELECT a,b FROM t GROUP BY a.        it's error.
+    ///      SELECT a,count(b) FROM t GROUP BY b. it's error.
+    fn validate_groupby_illegal_column(
+        &self,
         select_items: &[ExprRef],
+        groupby: &[ExprRef],
+        keyed_tables: impl Iterator<Item = TableId> + Clone,
         arena: &PlanArena<'_>,
     ) -> Result<(), DatabaseError> {
-        let local_columns = self.local_columns();
-        for (i, expr) in select_items.iter().enumerate() {
+        let mut unmatched_group_exprs = Vec::with_capacity(groupby.len());
+        for expr in groupby {
+            if let ScalarExpression::Alias { alias, .. } = arena.expression(*expr) {
+                let alias_expr = select_items.iter().find(|column| {
+                    if let ScalarExpression::Alias {
+                        alias: inner_alias, ..
+                    } = arena.expression(**column)
+                    {
+                        alias == inner_alias
+                    } else {
+                        false
+                    }
+                });
+
+                if let Some(inner_expr) = alias_expr {
+                    unmatched_group_exprs.push(*inner_expr);
+                }
+            } else {
+                unmatched_group_exprs.push(*expr);
+            }
+        }
+
+        for expr in select_items {
             if expr.has_window_call(arena)? {
-                HavingOrderByValidator::new(&self.context.group_by_exprs, &self.context.agg_calls)
+                HavingOrderByValidator::new(groupby, &self.context.agg_calls)
                     .visit(*expr, arena)?;
                 continue;
             }
-            GroupedExprValidator {
-                group_by_exprs: &self.context.group_by_exprs,
-                functional_columns: &self.context.functional_columns,
-                local_columns: &local_columns,
-                position: i + 1,
-                clause: "SELECT list",
+            if expr.has_agg_call(arena)? {
+                continue;
             }
-            .visit(*expr, arena)?;
+            if !expr.any_referenced_column(arena, |_, _| true)? {
+                if let Some(position) = unmatched_group_exprs
+                    .iter()
+                    .position(|group_expr| expr.eq_ignore_colref_pos(*group_expr, arena))
+                {
+                    unmatched_group_exprs.remove(position);
+                }
+                continue;
+            }
+            let Some(position) = unmatched_group_exprs
+                .iter()
+                .position(|group_expr| expr.eq_ignore_colref_pos(*group_expr, arena))
+            else {
+                if expr.all_referenced_columns(arena, |arena, column, _| {
+                    is_key_dependent(keyed_tables.clone(), *column, arena)
+                })? {
+                    continue;
+                }
+                return Err(DatabaseError::AggMiss(format!(
+                    "`{}` must appear in the GROUP BY clause or be used in an aggregate function",
+                    expr.output_name(arena)
+                )));
+            };
+            unmatched_group_exprs.remove(position);
         }
+
+        unmatched_group_exprs.retain(|expr| {
+            !matches!(
+                arena.expression(expr.unpack_alias(arena)),
+                ScalarExpression::InitValue { .. }
+            )
+        });
+        if !unmatched_group_exprs.is_empty() {
+            return Err(DatabaseError::AggMiss(
+                "in the GROUP BY clause the field must be in the select clause".to_string(),
+            ));
+        }
+
         Ok(())
     }
 
@@ -448,7 +355,6 @@ impl<T: StorageTransaction, A: AsRef<[(usize, LogicalType)]>> Binder<'_, '_, T, 
                     false
                 }
             }) {
-                Self::check_groupable(select_list[i], arena)?;
                 // GROUP BY evaluates against the aggregate input, while the select
                 // expression is later rewritten against aggregate output.
                 self.context
@@ -457,7 +363,6 @@ impl<T: StorageTransaction, A: AsRef<[(usize, LogicalType)]>> Binder<'_, '_, T, 
                 return Ok(());
             }
         }
-        Self::check_groupable(expr, arena)?;
 
         if let Some(i) = select_list
             .iter()
@@ -466,20 +371,6 @@ impl<T: StorageTransaction, A: AsRef<[(usize, LogicalType)]>> Binder<'_, '_, T, 
             self.context
                 .group_by_exprs
                 .push(select_list[i].clone_expression(arena)?);
-        } else {
-            // Grouped but not selected, e.g. `SELECT COUNT(*) FROM t GROUP BY a`.
-            self.context.group_by_exprs.push(expr);
-        }
-        Ok(())
-    }
-
-    /// An aggregate cannot be grouped on (`GROUP BY 2` naming `COUNT(*)`, or its alias).
-    fn check_groupable(expr: ExprRef, arena: &(dyn MetaArena + '_)) -> Result<(), DatabaseError> {
-        if expr.has_agg_call(arena)? {
-            return Err(DatabaseError::AggMiss(format!(
-                "Can't group on '{}'",
-                expr.output_name(arena)
-            )));
         }
         Ok(())
     }
@@ -556,8 +447,6 @@ impl ExprVisitor<dyn MetaArena + '_> for HavingOrderByValidator<'_> {
                 }
             }
             ScalarExpression::Empty | ScalarExpression::TableFunction(_) => unreachable!(),
-            // A grouped expression, e.g. `ORDER BY id + 1` under `GROUP BY id + 1`.
-            _ if contains(self.group_by_exprs) => Ok(()),
             _ => walk_expr(self, expr, arena),
         }
     }
@@ -643,16 +532,13 @@ mod tests {
     use crate::binder::test::build_t1_table;
     use crate::binder::{Binder, BinderContext};
     use crate::catalog::{ColumnCatalog, ColumnDesc, ColumnRef};
-    use crate::db::DataBaseBuilder;
     use crate::errors::DatabaseError;
     use crate::expression::agg::AggKind;
     use crate::expression::visitor_mut::ExprVisitorMut;
     use crate::expression::{AliasType, BinaryOperator, ScalarExpression};
-    use crate::planner::operator::Operator;
-    use crate::planner::{ExprRef, LogicalPlan, PlanArena};
+    use crate::planner::{ExprRef, PlanArena};
     use crate::storage::Storage;
     use crate::types::LogicalType;
-    use tempfile::TempDir;
 
     fn test_column(arena: &mut PlanArena, name: &str, ty: LogicalType) -> ColumnRef {
         arena.alloc_column(ColumnCatalog::new(
@@ -667,6 +553,7 @@ mod tests {
             distinct: false,
             kind: AggKind::Count,
             args: vec![expr],
+            order_by: Vec::new(),
             ty: LogicalType::Bigint,
         })
     }
@@ -748,162 +635,27 @@ mod tests {
         Ok(())
     }
 
-    fn aggregate_group_by_len(plan: &LogicalPlan) -> Option<usize> {
-        if let Operator::Aggregate(aggregate) = &plan.operator {
-            return Some(aggregate.groupby_exprs.len());
-        }
-        plan.childrens.iter().find_map(aggregate_group_by_len)
-    }
-
-    #[test]
-    async fn test_functional_dependency_on_primary_key() -> Result<(), DatabaseError> {
-        let tables = build_t1_table().await?;
-
-        // `c2` is appended to the GROUP BY list because it depends on the key `c1`.
-        let plan = tables.plan("select c1, c2 from t1 group by c1")?;
-        assert_eq!(aggregate_group_by_len(&plan), Some(2));
-        let plan = tables.plan("select c1, count(*) from t1 group by c1 having c2 > 1")?;
-        assert_eq!(aggregate_group_by_len(&plan), Some(2));
-        let plan = tables.plan("select c1 from t1 group by c1 order by c2 + 1")?;
-        assert_eq!(aggregate_group_by_len(&plan), Some(2));
-        // Repeated references append the column once.
-        let plan = tables.plan("select c1, c2, c2 + 1 from t1 group by c1 order by c2")?;
-        assert_eq!(aggregate_group_by_len(&plan), Some(2));
-        let plan = tables.plan("select t.c1, t.c2 from t1 t group by t.c1 order by t.c2")?;
-        assert_eq!(aggregate_group_by_len(&plan), Some(2));
-        let plan = tables.plan("select c1 as k, c2 from t1 group by k")?;
-        assert_eq!(aggregate_group_by_len(&plan), Some(2));
-
-        // A grouped expression stays usable as a whole in ORDER BY and HAVING.
-        tables.plan(
-            "select c2 + 1, count(*) from t1 group by c2 + 1 having c2 + 1 > 1 order by c2 + 1",
-        )?;
-
-        // Grouping a non-key column determines nothing else.
-        assert!(matches!(
-            tables.plan("select c2, c1 from t1 group by c2"),
-            Err(DatabaseError::AggMiss(_))
-        ));
-        assert!(matches!(
-            tables.plan("select c2 from t1 group by c2 order by c1"),
-            Err(DatabaseError::AggMiss(_))
-        ));
-        assert!(matches!(
-            tables.plan("select c2, count(*) from t1 group by c2 having c1 > 1"),
-            Err(DatabaseError::AggMiss(_))
-        ));
-        // An expression over the key is not the key.
-        assert!(matches!(
-            tables.plan("select c1 + 1 as k, c2 from t1 group by k"),
-            Err(DatabaseError::AggMiss(_))
-        ));
-        // A key only determines its own source.
-        assert!(matches!(
-            tables.plan("select c1, c4 from t1 join t2 on c1 = c3 group by c1"),
-            Err(DatabaseError::AggMiss(_))
-        ));
-        let plan =
-            tables.plan("select c1, c2, c3, c4 from t1 join t2 on c1 = c3 group by c1, c3")?;
-        assert_eq!(aggregate_group_by_len(&plan), Some(4));
-        // Derived tables carry no key.
-        assert!(matches!(
-            tables.plan("select d.c1, d.c2 from (select c1, c2 from t1) d group by d.c1"),
-            Err(DatabaseError::AggMiss(_))
-        ));
-
-        Ok(())
-    }
-
-    #[test]
-    async fn test_functional_dependency_per_alias_in_self_join() -> Result<(), DatabaseError> {
-        let tables = build_t1_table().await?;
-
-        let plan = tables.plan(
-            "select p.c1, p.c2, count(c.c1) from t1 p left join t1 c on c.c2 = p.c1 \
-             group by p.c1 order by p.c2",
-        )?;
-        assert_eq!(aggregate_group_by_len(&plan), Some(2));
-        for sql in [
-            "select p.c1, c.c2 from t1 p left join t1 c on c.c2 = p.c1 group by p.c1",
-            "select p.c1, count(*) from t1 p left join t1 c on c.c2 = p.c1 group by p.c1 \
-             order by c.c2",
-            "select p.c1, count(*) from t1 p left join t1 c on c.c2 = p.c1 group by p.c1 \
-             having c.c2 > 1",
-        ] {
-            assert!(
-                matches!(tables.plan(sql), Err(DatabaseError::AggMiss(_))),
-                "{sql}"
-            );
-        }
-        let plan = tables.plan(
-            "select p.c1, c.c1, p.c2, c.c2 from t1 p join t1 c on c.c2 = p.c1 \
-             group by p.c1, c.c1",
-        )?;
-        assert_eq!(aggregate_group_by_len(&plan), Some(4));
-
-        Ok(())
-    }
-
-    #[test]
-    async fn test_functional_dependency_on_composite_key() -> Result<(), DatabaseError> {
-        let temp_dir = TempDir::new().expect("unable to create temporary working directory");
-        let mut database = DataBaseBuilder::path(temp_dir.path())
-            .build_in_memory()
-            .await?;
-        database
-            .ddl("create table fd_pair (a int, b int, v varchar, primary key (a, b))")
-            .await?;
-        database
-            .run("insert into fd_pair values (1, 1, 'x'), (1, 2, 'y'), (2, 1, 'z')")
-            .await?
-            .done()
-            .await?;
-
-        let mut iter = database
-            .run("select k.b, k.a, k.v from fd_pair k group by k.b, k.a having k.v <> 'y' order by k.v desc")
-            .await?;
-        let mut rows = Vec::new();
-        while let Some(row) = iter
-            .next_tuple(|_, tuple| {
-                (0..tuple.len())
-                    .map(|i| tuple.get(i).map(ToString::to_string).unwrap_or_default())
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
-            .await?
-        {
-            rows.push(row);
-        }
-        iter.done().await?;
-        assert_eq!(rows, vec!["1 2 z".to_string(), "1 1 x".to_string()]);
-
-        assert!(matches!(
-            database.run("select a, v from fd_pair group by a").await,
-            Err(DatabaseError::AggMiss(_))
-        ));
-
-        Ok(())
-    }
-
     #[test]
     async fn test_validate_having_orderby_rejects_missing_group_expr() -> Result<(), DatabaseError>
     {
         let tables = build_t1_table().await?;
-        let function_registry = crate::function::registry::FunctionRegistry::new();
+        let scala_functions = Default::default();
+        let table_functions = Default::default();
+        let aggregate_functions = Default::default();
         let transaction = tables.storage.transaction()?;
         let arena = tables.table_arena.borrow();
+        let dialect = crate::dialect::GenericSqlDialect::new();
         let args: [(usize, LogicalType); 0] = [];
-        #[cfg(feature = "parser")]
-        let generic_dialect = crate::dialect::GenericSqlDialect::new();
         let mut binder = Binder::new(
             BinderContext::new(
                 &arena.names,
                 &arena.tables,
                 &arena.views,
                 &transaction,
-                &function_registry,
-                #[cfg(feature = "parser")]
-                &generic_dialect,
+                &scala_functions,
+                &table_functions,
+                &aggregate_functions,
+                &dialect,
             ),
             &args,
             None,
@@ -952,37 +704,6 @@ mod tests {
             Err(DatabaseError::AggMiss(_))
         ));
 
-        Ok(())
-    }
-
-    #[test]
-    async fn test_aggregate_without_group_by_rejects_bare_columns() -> Result<(), DatabaseError> {
-        let tables = build_t1_table().await?;
-        let agg_miss = |sql: &str| matches!(tables.plan(sql), Err(DatabaseError::AggMiss(_)));
-
-        // A non-aggregated column anywhere in the output of an ungrouped aggregate query.
-        for sql in [
-            "select c1, max(c2) from t1",
-            "select max(c2), c1 from t1",
-            "select c1 + max(c2) from t1",
-            "select max(c2) from t1 having c1 > 0",
-            "select max(c2) from t1 order by c1",
-            "select sum(c1) over (), max(c2) from t1",
-        ] {
-            assert!(agg_miss(sql), "{sql} should be rejected");
-        }
-
-        // Aggregates, expressions over them, constants and outer columns are fine.
-        for sql in [
-            "select max(c2) + 1, count(*), 123, 'abc' from t1",
-            "select max(c2) as m from t1 order by m",
-            "select max(c2) from t1 having max(c2) > 1",
-            "select c1, (select max(c3) + t1.c1 from t2) from t1",
-            "select max(m) from (select c1 as m from t1) s",
-            "select c1, max(c2) from t1 group by c1",
-        ] {
-            tables.plan(sql)?;
-        }
         Ok(())
     }
 }

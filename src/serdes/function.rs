@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::errors::DatabaseError;
+use crate::expression::function::aggregate::ArcAggFunctionImpl;
 use crate::expression::function::scala::ArcScalarFunctionImpl;
 use crate::expression::function::table::ArcTableFunctionImpl;
 use crate::expression::function::FunctionSummary;
@@ -37,16 +38,16 @@ impl ReferenceSerialization for ArcScalarFunctionImpl {
         arena: &mut A,
     ) -> Result<Self, DatabaseError> {
         let summary = FunctionSummary::decode(reader, context.as_deref_mut(), arena)?;
-        let Some(registry) = context
+        let Some(functions) = context
             .as_deref()
-            .and_then(ReferenceDecodeContext::function_registry)
+            .and_then(ReferenceDecodeContext::scala_functions)
         else {
             return Err(DatabaseError::InvalidValue(format!(
                 "scalar function decode context missing for {}",
                 summary.name
             )));
         };
-        let Some(function) = registry.get_scalar(&summary) else {
+        let Some(function) = functions.get(&summary) else {
             return Err(DatabaseError::InvalidValue(format!(
                 "scalar function not found when decoding: {}",
                 summary.name
@@ -73,16 +74,16 @@ impl ReferenceSerialization for ArcTableFunctionImpl {
         arena: &mut A,
     ) -> Result<Self, DatabaseError> {
         let summary = FunctionSummary::decode(reader, context.as_deref_mut(), arena)?;
-        let Some(registry) = context
+        let Some(functions) = context
             .as_deref()
-            .and_then(ReferenceDecodeContext::function_registry)
+            .and_then(ReferenceDecodeContext::table_functions)
         else {
             return Err(DatabaseError::InvalidValue(format!(
                 "table function decode context missing for {}",
                 summary.name
             )));
         };
-        let Some(function) = registry.get_table(&summary) else {
+        let Some(function) = functions.get(&summary) else {
             return Err(DatabaseError::InvalidValue(format!(
                 "table function not found when decoding: {}",
                 summary.name
@@ -93,12 +94,48 @@ impl ReferenceSerialization for ArcTableFunctionImpl {
     }
 }
 
+impl ReferenceSerialization for ArcAggFunctionImpl {
+    fn encode<W: Write, A: MetaArena + ?Sized>(
+        &self,
+        writer: &mut W,
+        is_direct: bool,
+        arena: &A,
+    ) -> Result<(), DatabaseError> {
+        self.summary().encode(writer, is_direct, arena)
+    }
+
+    fn decode<T: StorageTransaction, R: Read, A: MetaArena + ?Sized>(
+        reader: &mut R,
+        mut context: Option<&mut ReferenceDecodeContext<'_, T>>,
+        arena: &mut A,
+    ) -> Result<Self, DatabaseError> {
+        let summary = FunctionSummary::decode(reader, context.as_deref_mut(), arena)?;
+        let Some(functions) = context
+            .as_deref()
+            .and_then(ReferenceDecodeContext::aggregate_functions)
+        else {
+            return Err(DatabaseError::InvalidValue(format!(
+                "aggregate function decode context missing for {}",
+                summary.name
+            )));
+        };
+        let Some(function) = functions.get(&summary) else {
+            return Err(DatabaseError::InvalidValue(format!(
+                "aggregate function not found when decoding: {}",
+                summary.name
+            )));
+        };
+
+        Ok(Self(function.clone()))
+    }
+}
+
 // GRCOV_EXCL_START
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[maybe_async]
 mod tests {
     use super::*;
-
+    use crate::db::{AggFunctions, ScalaFunctions, TableFunctions};
     use crate::planner::TableArena;
     use crate::serdes::ReferenceDecodeContext;
     use crate::storage::TestTransaction;
@@ -109,7 +146,7 @@ mod tests {
         let summary = FunctionSummary {
             name: name.into(),
             arg_types: vec![LogicalType::Integer],
-            persistence: crate::expression::function::PersistencePolicy::Durable,
+            variadic: false,
         };
         let mut bytes = Vec::new();
         summary
@@ -133,8 +170,11 @@ mod tests {
             .to_string()
             .contains("scalar function decode context missing"));
 
-        let function_registry = crate::function::registry::FunctionRegistry::new();
-        let mut context = ReferenceDecodeContext::with_functions(&function_registry);
+        let scalars = ScalaFunctions::default();
+        let table_functions = TableFunctions::default();
+        let aggregates = AggFunctions::default();
+        let mut context =
+            ReferenceDecodeContext::with_functions(&scalars, &table_functions, &aggregates);
         let err = ArcScalarFunctionImpl::decode::<TestTransaction, _, _>(
             &mut Cursor::new(&bytes),
             Some(&mut context),
@@ -159,8 +199,11 @@ mod tests {
             .to_string()
             .contains("table function decode context missing"));
 
-        let function_registry = crate::function::registry::FunctionRegistry::new();
-        let mut context = ReferenceDecodeContext::with_functions(&function_registry);
+        let scalars = ScalaFunctions::default();
+        let table_functions = TableFunctions::default();
+        let aggregates = AggFunctions::default();
+        let mut context =
+            ReferenceDecodeContext::with_functions(&scalars, &table_functions, &aggregates);
         let err = ArcTableFunctionImpl::decode::<TestTransaction, _, _>(
             &mut Cursor::new(&bytes),
             Some(&mut context),
@@ -168,6 +211,35 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("table function not found"));
+    }
+
+    #[test]
+    fn aggregate_function_decode_requires_context_and_registration() {
+        let bytes = encoded_summary("missing_aggregate");
+        let mut arena = TableArena::default();
+
+        let err = ArcAggFunctionImpl::decode::<TestTransaction, _, _>(
+            &mut Cursor::new(&bytes),
+            None,
+            &mut arena,
+        )
+        .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("aggregate function decode context missing"));
+
+        let scalars = ScalaFunctions::default();
+        let table_functions = TableFunctions::default();
+        let aggregates = AggFunctions::default();
+        let mut context =
+            ReferenceDecodeContext::with_functions(&scalars, &table_functions, &aggregates);
+        let err = ArcAggFunctionImpl::decode::<TestTransaction, _, _>(
+            &mut Cursor::new(&bytes),
+            Some(&mut context),
+            &mut arena,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("aggregate function not found"));
     }
 }
 // GRCOV_EXCL_STOP

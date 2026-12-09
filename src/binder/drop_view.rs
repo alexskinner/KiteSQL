@@ -24,12 +24,12 @@ use crate::types::LogicalType;
 impl<T: StorageTransaction, A: AsRef<[(usize, LogicalType)]>> Binder<'_, '_, T, A> {
     pub(crate) fn bind_drop_view(
         &mut self,
-        view_names: Vec<TableName>,
+        view_name: TableName,
         if_exists: bool,
     ) -> Result<LogicalPlan, DatabaseError> {
         Ok(LogicalPlan::new(
             Operator::DropView(DropViewOperator {
-                view_names,
+                view_name,
                 if_exists,
             }),
             Childrens::None,

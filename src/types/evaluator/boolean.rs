@@ -96,27 +96,19 @@ crate::define_cast_evaluator!(boolean_to_float_cast_eval, DataValue::Boolean(val
 crate::define_cast_evaluator!(boolean_to_double_cast_eval, DataValue::Boolean(value) => {
     Ok(DataValue::Float64(OrderedFloat(if value { 1.0 } else { 0.0 })))
 });
-fn boolean_text(value: bool) -> String {
-    if let Some(dialect) = crate::dialect::state::active() {
-        if let Some(text) = dialect.boolean_text(value) {
-            return text.to_string();
-        }
-    }
-    value.to_string()
-}
 crate::define_cast_evaluator!(
     boolean_to_char_cast_eval {
         len: u32,
         unit: CharLengthUnits
     },
-    DataValue::Boolean(value) => |this| to_char(boolean_text(value).as_str(), this.len, this.unit)
+    DataValue::Boolean(value) => |this| to_char(value.to_string(), this.len, this.unit)
 );
 crate::define_cast_evaluator!(
     boolean_to_varchar_cast_eval {
         len: Option<u32>,
         unit: CharLengthUnits
     },
-    DataValue::Boolean(value) => |this| to_varchar(boolean_text(value).as_str(), this.len, this.unit)
+    DataValue::Boolean(value) => |this| to_varchar(value.to_string(), this.len, this.unit)
 );
 crate::define_cast_evaluator!(
     boolean_to_varbinary_cast_eval { len: Option<u32> },

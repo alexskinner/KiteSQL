@@ -60,10 +60,7 @@ fn format_not_null_message(column: &Option<String>, span: &Option<SqlErrorSpan>)
 pub enum DatabaseError {
     AggMiss(String),
     AmbiguousColumn(String),
-    AmbiguousFunction {
-        name: String,
-        candidates: Vec<String>,
-    },
+    AmbiguousFunction(String),
     CacheSizeOverFlow,
     CastFail {
         from: LogicalType,
@@ -84,10 +81,8 @@ pub enum DatabaseError {
     DuplicateColumn(String),
     DuplicateIndex(String),
     DuplicateTableName(String),
-    DuplicateTargetColumn(String),
     DuplicatePrimaryKey,
     DuplicateUniqueValue,
-    FunctionAlreadyExists(String),
     FunctionNotFound {
         name: String,
         span: Option<SqlErrorSpan>,
@@ -127,8 +122,8 @@ pub enum DatabaseError {
     ParseDate(ParseError),
     ParseFloat(ParseFloatError),
     ParseInt(ParseIntError),
-    #[cfg(feature = "parser")]
-    ParserSql(ParserError),
+    /// The SQL text could not be parsed; the message comes from the dialect's parser.
+    ParserSql(String),
     PrimaryKeyNotFound,
     PrimaryKeyTooManyLayers,
     #[cfg(all(not(target_arch = "wasm32"), feature = "lmdb"))]
@@ -141,15 +136,9 @@ pub enum DatabaseError {
     ObjectStore(slatedb::object_store::Error),
     SharedNotAlign,
     SourceNotFound,
-    StaleCatalog,
-    ForeignProgram,
     TableExists,
     TableNotFound,
     TransactionAlreadyExists,
-    StatementRollbackFailed {
-        statement_error: String,
-        rollback_error: String,
-    },
     #[cfg(feature = "decimal")]
     TryFromDecimal(rust_decimal::Error),
     TryFromInt(TryFromIntError),
@@ -169,11 +158,9 @@ impl fmt::Display for DatabaseError {
         match self {
             Self::AggMiss(value) => write!(f, "agg miss: {value}"),
             Self::AmbiguousColumn(value) => write!(f, "column: `{value}` is ambiguous"),
-            Self::AmbiguousFunction { name, candidates } => write!(
+            Self::AmbiguousFunction(value) => write!(
                 f,
-                "function: `{}` is ambiguous, candidates: {}",
-                name,
-                candidates.join(", ")
+                "function: `{value}` is ambiguous for the given argument types, add explicit casts"
             ),
             Self::CacheSizeOverFlow => f.write_str("cache size overflow"),
             Self::CastFail { from, to, span } => {
@@ -197,18 +184,12 @@ impl fmt::Display for DatabaseError {
             Self::DefaultNotExist => f.write_str("default does not exist"),
             Self::DuplicateColumn(value) => write!(f, "column: `{value}` already exists"),
             Self::DuplicateIndex(value) => write!(f, "index: `{value}` already exists"),
-            Self::DuplicateTargetColumn(value) => {
-                write!(f, "column: `{value}` specified more than once")
-            }
             Self::DuplicateTableName(value) => {
                 write!(f, "table name: `{value}` specified more than once")
             }
             Self::DuplicatePrimaryKey => f.write_str("duplicate primary key"),
             Self::DuplicateUniqueValue => {
                 f.write_str("the column has been declared unique and the value already exists")
-            }
-            Self::FunctionAlreadyExists(name) => {
-                write!(f, "function: `{name}` already exists")
             }
             Self::FunctionNotFound { name, span } => {
                 write!(
@@ -254,7 +235,6 @@ impl fmt::Display for DatabaseError {
             Self::ParseDate(err) => write!(f, "parser date: {err}"),
             Self::ParseFloat(err) => write!(f, "parser float: {err}"),
             Self::ParseInt(err) => write!(f, "parser int: {err}"),
-            #[cfg(feature = "parser")]
             Self::ParserSql(err) => write!(f, "parser sql: {err}"),
             Self::PrimaryKeyNotFound => f.write_str("must contain primary key!"),
             Self::PrimaryKeyTooManyLayers => {
@@ -272,19 +252,9 @@ impl fmt::Display for DatabaseError {
                 f.write_str("the number of caches cannot be divisible by the number of shards")
             }
             Self::SourceNotFound => f.write_str("the table or view not found"),
-            Self::StaleCatalog => f.write_str("prepared program was bound to an older catalog generation and cannot be reused after DDL. prepare a new program to see the latest schema"),
-            Self::ForeignProgram => f.write_str("prepared program was created on a different database instance and cannot be executed here. prepare a new program on this database"),
             Self::TableExists => f.write_str("the table already exists"),
             Self::TableNotFound => f.write_str("the table not found"),
             Self::TransactionAlreadyExists => f.write_str("transaction already exists"),
-            Self::StatementRollbackFailed {
-                statement_error,
-                rollback_error,
-            } => write!(
-                f,
-                "Statement failed: {}. Rollback also failed: {}. Transaction needs ROLLBACK.",
-                statement_error, rollback_error
-            ),
             #[cfg(feature = "decimal")]
             Self::TryFromDecimal(err) => write!(f, "try from decimal: {err}"),
             Self::TryFromInt(err) => write!(f, "try from int: {err}"),
@@ -325,8 +295,6 @@ impl Error for DatabaseError {
             Self::ParseDate(err) => Some(err),
             Self::ParseFloat(err) => Some(err),
             Self::ParseInt(err) => Some(err),
-            #[cfg(feature = "parser")]
-            Self::ParserSql(err) => Some(err),
             #[cfg(all(not(target_arch = "wasm32"), feature = "lmdb"))]
             Self::Lmdb(err) => Some(err),
             #[cfg(all(not(target_arch = "wasm32"), feature = "rocksdb"))]
@@ -364,7 +332,11 @@ impl_from_database_error!(ParseError, ParseDate);
 impl_from_database_error!(ParseFloatError, ParseFloat);
 impl_from_database_error!(ParseIntError, ParseInt);
 #[cfg(feature = "parser")]
-impl_from_database_error!(ParserError, ParserSql);
+impl From<ParserError> for DatabaseError {
+    fn from(value: ParserError) -> Self {
+        Self::ParserSql(value.to_string())
+    }
+}
 #[cfg(all(not(target_arch = "wasm32"), feature = "lmdb"))]
 impl_from_database_error!(lmdb::Error, Lmdb);
 #[cfg(all(not(target_arch = "wasm32"), feature = "rocksdb"))]
@@ -731,10 +703,6 @@ mod tests {
                 "table name: `t` specified more than once",
             ),
             (
-                DatabaseError::DuplicateTargetColumn("a".into()),
-                "column: `a` specified more than once",
-            ),
-            (
                 DatabaseError::InvalidPlan("join key".into()),
                 "invalid plan: join key",
             ),
@@ -900,7 +868,6 @@ mod tests {
                 .unwrap_err()
                 .into();
             assert!(err.to_string().starts_with("parser sql:"));
-            assert!(Error::source(&err).is_some());
         }
 
         #[cfg(feature = "decimal")]

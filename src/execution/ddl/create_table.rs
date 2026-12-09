@@ -52,12 +52,8 @@ impl<'a, T: StorageTransaction + 'a> ExecutorNode<'a, T> for CreateTable<'a> {
         let CreateTableOperator {
             table_name,
             columns,
+            composite_unique_keys,
             if_not_exists,
-            unique_constraints,
-            index_constraints,
-            display_types,
-            identity,
-            binary_text_columns,
         } = self.op;
 
         let (transaction, table_codec) = arena.transaction_codec_mut();
@@ -67,34 +63,11 @@ impl<'a, T: StorageTransaction + 'a> ExecutorNode<'a, T> for CreateTable<'a> {
                 plan_arena,
                 table_name.clone(),
                 columns.clone(),
+                composite_unique_keys,
                 *if_not_exists,
-                unique_constraints.clone(),
-                index_constraints.clone(),
-                display_types.clone(),
             )
             .await?;
-        if let Some(mut table) = table {
-            if let Some(identity) = identity {
-                transaction
-                    .set_identity(
-                        table_codec,
-                        plan_arena,
-                        &mut table,
-                        &identity.column,
-                        identity.start.map(i128::from),
-                    )
-                    .await?;
-            }
-            if !binary_text_columns.is_empty() {
-                transaction
-                    .set_binary_text_columns(
-                        table_codec,
-                        plan_arena,
-                        &mut table,
-                        binary_text_columns,
-                    )
-                    .await?;
-            }
+        if let Some(table) = table {
             arena.push_ddl_apply(DDLApply::upsert_table(table, false));
         }
 

@@ -36,11 +36,11 @@ impl WindowFunctionKind {
         }
     }
 
-    pub(crate) fn name(&self) -> std::borrow::Cow<'static, str> {
+    pub(crate) fn name(&self) -> &str {
         match self {
-            Self::RowNumber => "row_number".into(),
-            Self::Rank => "rank".into(),
-            Self::DenseRank => "dense_rank".into(),
+            Self::RowNumber => "row_number",
+            Self::Rank => "rank",
+            Self::DenseRank => "dense_rank",
             Self::Aggregate(kind) => kind.name(),
         }
     }

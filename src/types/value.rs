@@ -485,9 +485,7 @@ impl PartialEq for DataValue {
             (UInt64(_), _) => false,
             (Binary { value: v1, .. }, Binary { value: v2, .. }) => v1.eq(v2),
             (Binary { .. }, _) => false,
-            (Utf8 { value: v1, .. }, Utf8 { value: v2, .. }) => {
-                crate::types::collation::text_eq(v1.as_str(), v2.as_str())
-            }
+            (Utf8 { value: v1, .. }, Utf8 { value: v2, .. }) => v1.eq(v2),
             (Utf8 { .. }, _) => false,
             (Null, Null) => true,
             (Null, _) => false,
@@ -581,9 +579,7 @@ impl PartialOrd for DataValue {
             (UInt64(_), _) => None,
             (Binary { value: v1, .. }, Binary { value: v2, .. }) => v1.partial_cmp(v2),
             (Binary { .. }, _) => None,
-            (Utf8 { value: v1, .. }, Utf8 { value: v2, .. }) => {
-                Some(crate::types::collation::text_cmp(v1.as_str(), v2.as_str()))
-            }
+            (Utf8 { value: v1, .. }, Utf8 { value: v2, .. }) => v1.partial_cmp(v2),
             (Utf8 { .. }, _) => None,
             (Null, Null) => Some(Ordering::Equal),
             (Null, _) => None,
@@ -686,7 +682,7 @@ impl Hash for DataValue {
             }
             Utf8 { value: v, .. } => {
                 12u8.hash(state);
-                crate::types::collation::text_hash(v.as_str(), state);
+                v.hash(state);
             }
             Date32(v) => {
                 13u8.hash(state);
@@ -767,7 +763,12 @@ impl DataValue {
         };
         self.clone_from(input);
         if self.logical_type() != *ty {
-            *self = mem::replace(self, DataValue::Null).cast(ty)?;
+            // A value out of `ty` lands on MIN or MAX instead of failing. E.g. a DOUBLE `$1`
+            // on an INT column, whose range keeps the predicate in the Filter:
+            //   `a = $1`, 1e10   scans MAX, which the Filter drops
+            //   `a < $1`, 1e10   scans every row up to MAX
+            //   `a < $1`, NaN    the same: NaN is the greatest float, not 0
+            *self = mem::replace(self, DataValue::Null).cast_saturating(ty)?;
         }
         Ok(self.is_null())
     }
@@ -1143,6 +1144,7 @@ impl DataValue {
 
                 DataValue::Tuple(values)
             }
+            LogicalType::Any => unreachable!("`Any` is only a function parameter type"),
         }
     }
 
@@ -1343,10 +1345,7 @@ impl DataValue {
             DataValue::Time32(v, ..) => encode_u!(b, v),
             DataValue::UInt64(v) => encode_u!(b, v),
             DataValue::Binary { value, .. } => Self::encode_string(b, value),
-            DataValue::Utf8 { value: v, .. } => Self::encode_string(
-                b,
-                crate::types::collation::encoding_key(v.as_str()).as_bytes(),
-            ),
+            DataValue::Utf8 { value: v, .. } => Self::encode_string(b, v.as_bytes()),
             DataValue::Boolean(v) => b.push_byte(if *v { b'1' } else { b'0' }),
             DataValue::Float32(f) => {
                 let mut u = f.to_bits();
@@ -1388,6 +1387,46 @@ impl DataValue {
         b: &mut B,
     ) -> Result<(), DatabaseError> {
         self.memcomparable_encode_with_null_order(b, false)
+    }
+
+    pub(crate) fn truncate_index_key(
+        &self,
+        prefix_len: Option<u32>,
+    ) -> Result<Option<Self>, DatabaseError> {
+        let Some(len) = prefix_len else {
+            return Ok(None);
+        };
+        Ok(match self {
+            Self::Utf8 { value, .. } => {
+                let end = value
+                    .char_indices()
+                    .nth(len as usize)
+                    .map_or(value.len(), |(i, _)| i);
+                Some(Self::Utf8 {
+                    value: (&value[..end]).into(),
+                    ty: Utf8Type::Variable(Some(len)),
+                    unit: CharLengthUnits::Characters,
+                })
+            }
+            Self::Binary { value, .. } => Some(Self::Binary {
+                value: (&value[..value.len().min(len as usize)]).into(),
+                len: Some(len),
+            }),
+            Self::Null => None,
+            _ => return Err(DatabaseError::InvalidIndex),
+        })
+    }
+
+    pub(crate) fn index_key_len_hint(&self, prefix_len: Option<u32>) -> usize {
+        let len = match (self, prefix_len) {
+            // A UTF-8 character takes at most four bytes. No need to scan the string here.
+            (Self::Utf8 { value, .. }, Some(len)) => {
+                value.len().min((len as usize).saturating_mul(4))
+            }
+            (Self::Binary { value, .. }, Some(len)) => value.len().min(len as usize),
+            _ => return self.memcomparable_len_hint(),
+        };
+        1 + Self::encoded_string_len(len)
     }
 
     pub(crate) fn memcomparable_len_hint(&self) -> usize {
@@ -1451,6 +1490,7 @@ impl DataValue {
                 }
                 return Ok(());
             }
+            LogicalType::Any => unreachable!("`Any` is only a function parameter type"),
         };
         let mut discard = [0u8; 8];
         reader.read_exact(&mut discard[..size])?;
@@ -1561,6 +1601,7 @@ impl DataValue {
                 }
                 Ok(DataValue::Tuple(values))
             }
+            LogicalType::Any => unreachable!("`Any` is only a function parameter type"),
         }
     }
 
@@ -1761,7 +1802,7 @@ impl DataValue {
 
     pub fn cast(self, to: &LogicalType) -> Result<DataValue, DatabaseError> {
         let from = self.logical_type();
-        if &from == to {
+        if &from == to || matches!(to, LogicalType::Any) {
             return Ok(self);
         }
 
@@ -1811,9 +1852,7 @@ impl DataValue {
     #[cfg(feature = "decimal")]
     pub(crate) fn decimal_round_i(option: &Option<u8>, decimal: &mut Decimal) {
         if let Some(scale) = option {
-            let mut new_decimal = decimal.trunc_with_scale(*scale as u32);
-            // DECIMAL(p, s) values carry scale s: `2` becomes `2.000` for DECIMAL(5, 3)
-            new_decimal.rescale(*scale as u32);
+            let new_decimal = decimal.trunc_with_scale(*scale as u32);
             let _ = mem::replace(decimal, new_decimal);
         }
     }
@@ -1821,12 +1860,10 @@ impl DataValue {
     #[cfg(feature = "decimal")]
     pub(crate) fn decimal_round_f(option: &Option<u8>, decimal: &mut Decimal) {
         if let Some(scale) = option {
-            let mut new_decimal = decimal.round_dp_with_strategy(
+            let new_decimal = decimal.round_dp_with_strategy(
                 *scale as u32,
                 rust_decimal::RoundingStrategy::MidpointAwayFromZero,
             );
-            // round first (half away from zero), then pad: `1.2` becomes `1.20` for DECIMAL(3, 2)
-            new_decimal.rescale(*scale as u32);
             let _ = mem::replace(decimal, new_decimal);
         }
     }
@@ -2272,6 +2309,22 @@ mod test {
             let mut bytes = Vec::new();
             value.memcomparable_encode(&mut bytes)?;
             assert!(bytes.len() <= value.memcomparable_len_hint(), "{value:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn index_key_len_hint_bounds_prefix_encoding() -> Result<(), DatabaseError> {
+        for (value, prefix_len) in [
+            (DataValue::new_utf8("😀😀a long suffix".into()), 2),
+            (DataValue::from(vec![1; 32]), 8),
+        ] {
+            let hint = value.index_key_len_hint(Some(prefix_len));
+            let key = value.truncate_index_key(Some(prefix_len))?.unwrap();
+            let mut bytes = Vec::new();
+            key.memcomparable_encode(&mut bytes)?;
+            assert!(bytes.len() <= hint);
+            assert!(hint < value.memcomparable_len_hint());
         }
         Ok(())
     }

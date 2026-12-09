@@ -63,48 +63,33 @@ impl<'a> From<&'a [u8]> for Param<'a> {
 pub struct Program<'p> {
     pub(crate) executor: Executor<'p>,
     pub(crate) arena: ExecMetaArena<ParamArena<'p>>,
-    /// Database instance ID this program was prepared on.
-    pub(crate) db_id: Arc<()>,
-    /// Catalog generation this program was bound to, retained by the database for `'p`.
-    pub(crate) catalog: &'p PublishedCatalog,
 }
 
 #[maybe_async]
 impl<'p> Program<'p> {
     /// Runs the program with `params` in `transaction`. The returned iterator borrows the
     /// program until the execution ends.
-    pub async fn execute<'a, 'txn, 'v, S: Storage>(
+    pub async fn execute<'a, 'txn, 'v, S: Storage, D: SqlDialect>(
         &'a mut self,
-        transaction: &'a mut Transaction<'txn, S>,
+        transaction: &'a mut Transaction<'txn, S, D>,
         params: impl AsRef<[(usize, Param<'v>)]>,
     ) -> Result<ProgramIter<'a, 'p, S::TransactionType<'txn>>, DatabaseError>
     where
         'txn: 'p,
         'p: 'a,
     {
-        // Check that the program was prepared on the same database instance.
-        if !Arc::ptr_eq(&self.db_id, &transaction.db_id) {
-            return Err(DatabaseError::ForeignProgram);
-        }
-        // The program runs only in a transaction pinned to the generation it was planned
-        // against: otherwise its plan may name tables or columns that are gone or changed.
-        if self.catalog.generation() != transaction.catalog.generation() {
-            return Err(DatabaseError::StaleCatalog);
-        }
-        let catalog = self.catalog;
-        self.bind(params.as_ref())?;
+        self.bind(transaction.state.table_arena(), params.as_ref())?;
         if transaction.read_only && !self.read_only() {
             return Err(DatabaseError::UnsupportedStmt(
                 "cannot write in a read-only transaction".into(),
             ));
         }
         let arena = start_execution_inner(
-            &catalog.arena.borrow().tables,
+            transaction.state.table_cache(),
+            transaction.state.functions(),
             &mut transaction.inner,
             &mut self.executor,
             &mut self.arena,
-            Some(&transaction.state.function_registry),
-            true,
         )
         .await?;
         Ok(ProgramIter {
@@ -116,7 +101,19 @@ impl<'p> Program<'p> {
         })
     }
 
-    fn bind(&mut self, params: &[(usize, Param<'_>)]) -> Result<(), DatabaseError> {
+    fn bind(
+        &mut self,
+        table_arena: &TableArenaCell,
+        params: &[(usize, Param<'_>)],
+    ) -> Result<(), DatabaseError> {
+        if !std::ptr::eq(
+            self.arena.parent().plan_arena().table_arena_cell(),
+            table_arena,
+        ) {
+            return Err(DatabaseError::UnsupportedStmt(
+                "plan belongs to another database".into(),
+            ));
+        }
         self.arena.parent_mut().bind(params)?;
         self.arena.reset();
         Ok(())
@@ -127,10 +124,9 @@ impl<'p> Program<'p> {
     }
 }
 
-impl<S: Storage> Database<S> {
+impl<S: Storage, D: SqlDialect> Database<S, D> {
     /// Prepares SQL with explicit positional parameter types into a program.
     /// Parameter values are supplied separately for each execution.
-    #[cfg(feature = "parser")]
     pub fn program_sql(
         &self,
         sql: &str,
@@ -140,36 +136,24 @@ impl<S: Storage> Database<S> {
         let transaction = self
             .storage
             .transaction_with_isolation(self.transaction_isolation, true)?;
-        let catalog = self.state.retain(&self.state.catalog());
-        self.state
-            .prepare_plan(self.id.clone(), catalog, &statement, params, &transaction)
+        self.state.prepare_plan(&statement, params, &transaction)
     }
 }
 
-impl<'db, S: Storage> Transaction<'db, S> {
-    #[cfg(feature = "parser")]
+impl<'db, S: Storage, D: SqlDialect> Transaction<'db, S, D> {
     pub fn program_sql(
         &self,
         sql: &str,
         params: &[(usize, LogicalType)],
     ) -> Result<Program<'db>, DatabaseError> {
         let statement = self.state.parse_statement(sql)?;
-        self.state.prepare_plan(
-            self.db_id.clone(),
-            self.state.retain(&self.catalog),
-            &statement,
-            params,
-            &self.inner,
-        )
+        self.state.prepare_plan(&statement, params, &self.inner)
     }
 }
 
-impl<S: Storage> State<S> {
-    #[cfg(feature = "parser")]
+impl<S: Storage, D: SqlDialect> State<S, D> {
     pub(crate) fn prepare_plan<'a, 'txn>(
         &'a self,
-        db_id: Arc<()>,
-        catalog: &'a PublishedCatalog,
         statement: &Statement,
         params: &[(usize, LogicalType)],
         transaction: &S::TransactionType<'txn>,
@@ -185,7 +169,7 @@ impl<S: Storage> State<S> {
                 "DDL and ANALYZE require ddl/analyze".into(),
             ));
         }
-        self.prepare_plan_with(db_id, catalog, params, transaction, |binder, arena| {
+        self.prepare_plan_with(params, transaction, |binder, arena| {
             binder.bind(statement, arena)
         })
     }
@@ -197,8 +181,6 @@ impl<S: Storage> State<S> {
         F,
     >(
         &'a self,
-        db_id: Arc<()>,
-        catalog: &'a PublishedCatalog,
         params: A,
         transaction: &T,
         build: F,
@@ -209,13 +191,11 @@ impl<S: Storage> State<S> {
             &mut PlanArena<'a>,
         ) -> Result<LogicalPlan, DatabaseError>,
     {
-        let (plan, mut arena) = self.build_plan_in(catalog.view(), params, transaction, build)?;
+        let (plan, mut arena) = self.build_plan(params, transaction, build)?;
         let parameter_expressions = arena.parameter_expressions();
         Ok(Program {
             executor: Executor::new(plan, &arena),
             arena: ExecMetaArena::new(ParamArena::new(arena, parameter_expressions)),
-            db_id,
-            catalog,
         })
     }
 }
@@ -230,9 +210,7 @@ pub struct ProgramIter<'a, 'p, T: StorageTransaction + 'p> {
 impl<'a, 'p, T: StorageTransaction + 'p> ProgramIter<'a, 'p, T> {
     #[inline]
     pub fn schema<R>(&self, f: impl FnOnce(&SchemaView<'_, '_>) -> R) -> R {
-        let Program {
-            executor, arena, ..
-        } = &*self.program;
+        let Program { executor, arena } = &*self.program;
         f(&SchemaView::new(&executor.schema, arena))
     }
 
@@ -241,9 +219,7 @@ impl<'a, 'p, T: StorageTransaction + 'p> ProgramIter<'a, 'p, T> {
         &mut self,
         f: impl FnOnce(&SchemaView<'_, '_>, &mut ResultRow<'_, 'a>) -> R + MaybeSend,
     ) -> Result<Option<R>, DatabaseError> {
-        let Program {
-            executor, arena, ..
-        } = &mut *self.program;
+        let Program { executor, arena } = &mut *self.program;
         self.guard.next_tuple(executor, arena, f).await
     }
 
@@ -295,6 +271,7 @@ mod tests {
     use super::*;
     use crate::catalog::{ColumnCatalog, ColumnDesc};
     use crate::execution::dql::index_scan::IndexScan;
+    use crate::execution::ExecArena;
     use crate::expression::range_detacher::{Range, RangeValue};
     use crate::expression::{BinaryOperator, ScalarExpression};
     use crate::planner::operator::filter::FilterOperator;
@@ -363,7 +340,7 @@ mod tests {
             column_ids: vec![1],
             table_id: 0,
             pk_ty: LogicalType::Integer,
-            value_ty: LogicalType::Integer,
+            value_ty: vec![LogicalType::Integer.into()],
             name: "pk".into(),
             ty: IndexType::PrimaryKey { is_multiple: false },
         });
@@ -442,7 +419,7 @@ mod tests {
                 column_ids: vec![1],
                 table_id: 0,
                 pk_ty: LogicalType::Integer,
-                value_ty: LogicalType::Integer,
+                value_ty: vec![LogicalType::Integer.into()],
                 name: "other".into(),
                 ty: IndexType::Normal,
             });
@@ -492,7 +469,12 @@ mod tests {
                 continue;
             }
             let mut exec_buffer = crate::execution::ExecBuffer::default();
-            let mut exec_arena = crate::execution::ExecArena::new(context, &transaction);
+            let functions = (
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+            );
+            let mut exec_arena = ExecArena::new(context, functions, &transaction);
             let mut execution_arena =
                 crate::execution::ExecContext::new(&mut exec_buffer, &mut exec_arena);
             let mut ranges = Cow::Owned(Range::Dummy);
@@ -904,7 +886,12 @@ mod tests {
         let storage = crate::storage::new_test_storage().await;
         let transaction = storage.transaction()?;
         let mut exec_buffer = crate::execution::ExecBuffer::default();
-        let mut exec_arena = crate::execution::ExecArena::new(context, &transaction);
+        let functions = (
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+        );
+        let mut exec_arena = ExecArena::new(context, functions, &transaction);
         let mut execution_arena =
             crate::execution::ExecContext::new(&mut exec_buffer, &mut exec_arena);
         let mut ranges = Cow::Owned(Range::Dummy);
@@ -990,50 +977,6 @@ mod tests {
                 .map(DataValue::Int32)
                 .collect::<Vec<_>>();
             assert_eq!(rows, expected);
-        }
-        Ok(())
-    }
-
-    #[test]
-    async fn stale_program_after_ddl_publish_returns_clear_error() -> Result<(), DatabaseError> {
-        let mut db = DataBaseBuilder::path(".").build_in_memory().await?;
-        db.ddl("create table t (id int primary key, name varchar)")
-            .await?;
-        db.run("insert into t values (1, 'a'), (2, 'b')")
-            .await?
-            .done()
-            .await?;
-        let mut program = db.program_sql(
-            "select id from t where name = $1",
-            &[(
-                1,
-                LogicalType::Varchar(None, crate::types::CharLengthUnits::Characters),
-            )],
-        )?;
-        let mut tx = db.new_transaction(false)?;
-        let mut iter = program.execute(&mut tx, [(1, "a".into())]).await?;
-        assert_eq!(
-            iter.next_tuple(|_, row| row.value_at(0).clone()).await?,
-            Some(DataValue::Int32(1))
-        );
-        iter.done().await?;
-        tx.commit().await?;
-        {
-            let mut s = db.session();
-            s.run("BEGIN").await?.done().await?;
-            s.run("ALTER TABLE t ADD COLUMN age INT")
-                .await?
-                .done()
-                .await?;
-            s.run("COMMIT").await?;
-        }
-        let mut tx = db.new_transaction(false)?;
-        match program.execute(&mut tx, [(1, "a".into())]).await {
-            Err(DatabaseError::StaleCatalog) => {
-                // Expected error
-            }
-            Err(other) => panic!("Expected StaleCatalog error, got: {:?}", other),
-            Ok(_) => panic!("Expected error, but execution succeeded"),
         }
         Ok(())
     }

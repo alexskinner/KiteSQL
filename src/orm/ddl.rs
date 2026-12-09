@@ -1,4 +1,5 @@
 use super::*;
+use crate::planner::operator::create_index::CreateIndexOperator;
 
 enum OrmDefaultChange {
     NoChange,
@@ -7,13 +8,11 @@ enum OrmDefaultChange {
 }
 
 #[maybe_async]
-impl<S: Storage> Database<S> {
+impl<S: Storage, D: SqlDialect> Database<S, D> {
     fn table_catalog(&self, table_name: &str) -> Result<Option<TableCatalog>, DatabaseError> {
         let transaction = self.storage.transaction()?;
-        let catalog = self.state.catalog();
-        let arena = catalog.arena().borrow();
         transaction
-            .table(&arena.names, &arena.tables, table_name)
+            .table(self.state.names(), self.state.table_cache(), table_name)
             .map(|table| table.cloned())
     }
 
@@ -41,7 +40,7 @@ impl<S: Storage> Database<S> {
     /// database.create_table::<User>().unwrap();
     /// ```
     pub async fn create_table<M: Model>(&mut self) -> Result<(), DatabaseError> {
-        execute_create_table::<_, M>(self, false).await?;
+        execute_create_table::<_, _, M>(self, false).await?;
 
         for index in M::indexes() {
             execute_create_index(self, M::table_name(), index, false).await?;
@@ -56,7 +55,7 @@ impl<S: Storage> Database<S> {
     /// schema initialization should stay idempotent. Secondary indexes declared
     /// with `#[model(index)]` are created with `IF NOT EXISTS` as well.
     pub async fn create_table_if_not_exists<M: Model>(&mut self) -> Result<(), DatabaseError> {
-        execute_create_table::<_, M>(self, true).await?;
+        execute_create_table::<_, _, M>(self, true).await?;
 
         for index in M::indexes() {
             execute_create_index(self, M::table_name(), index, true).await?;
@@ -161,8 +160,7 @@ impl<S: Storage> Database<S> {
             return self.create_table::<M>().await;
         };
         let (table_primary_key, current_columns) = {
-            let catalog = self.state.catalog();
-            let table_arena = catalog.arena().borrow();
+            let table_arena = self.state.table_arena().borrow();
             let table_primary_key = table
                 .primary_keys()
                 .first()
@@ -186,7 +184,7 @@ impl<S: Storage> Database<S> {
             || !model_column_matches_catalog(
                 model_primary_key,
                 &table_primary_key,
-                &PlanArena::new(self.state.catalog().arena()),
+                &PlanArena::new(self.state.table_arena()),
             )?
         {
             return Err(DatabaseError::InvalidValue(::std::format!(
@@ -224,7 +222,7 @@ impl<S: Storage> Database<S> {
             if model_column_matches_catalog(
                 field,
                 current_column,
-                &PlanArena::new(self.state.catalog().arena()),
+                &PlanArena::new(self.state.table_arena()),
             )? {
                 continue;
             }
@@ -242,8 +240,7 @@ impl<S: Storage> Database<S> {
                 .await?;
             }
 
-            let catalog = self.state.catalog();
-            let arena = PlanArena::new(catalog.arena());
+            let arena = PlanArena::new(self.state.table_arena());
             if model_column_default(field) != catalog_column_default(current_column, &arena) {
                 execute_change_column(
                     self,
@@ -301,7 +298,7 @@ impl<S: Storage> Database<S> {
                 if model_column_rename_compatible(
                     model_field,
                     column,
-                    &PlanArena::new(self.state.catalog().arena()),
+                    &PlanArena::new(self.state.table_arena()),
                 )? {
                     candidates.push(column);
                 }
@@ -318,7 +315,7 @@ impl<S: Storage> Database<S> {
                 if model_column_rename_compatible(
                     other,
                     current_column,
-                    &PlanArena::new(self.state.catalog().arena()),
+                    &PlanArena::new(self.state.table_arena()),
                 )? {
                     reverse_candidates.push(other);
                 }
@@ -438,8 +435,8 @@ impl<S: Storage> Database<S> {
 }
 
 #[maybe_async]
-async fn execute_create_table<S: Storage, M: Model>(
-    database: &mut Database<S>,
+async fn execute_create_table<S: Storage, D: SqlDialect, M: Model>(
+    database: &mut Database<S, D>,
     if_not_exists: bool,
 ) -> Result<(), DatabaseError> {
     database
@@ -448,46 +445,37 @@ async fn execute_create_table<S: Storage, M: Model>(
                 .iter()
                 .map(|field| field.to_column_catalog(arena))
                 .collect::<Result<Vec<_>, _>>()?;
-            binder.bind_create_table(
-                M::table_name().into(),
-                columns,
-                if_not_exists,
-                Vec::new(),
-                Vec::new(),
-                std::collections::BTreeMap::new(),
-                None,
-            )
+            binder.bind_create_table(M::table_name().into(), columns, Vec::new(), if_not_exists)
         })
         .await
 }
 
 #[maybe_async]
-async fn execute_create_index<S: Storage>(
-    database: &mut Database<S>,
+async fn execute_create_index<S: Storage, D: SqlDialect>(
+    database: &mut Database<S, D>,
     table_name: &'static str,
     index: &(&'static str, &'static [&'static str], bool),
     if_not_exists: bool,
 ) -> Result<(), DatabaseError> {
     let (index_name, index_columns, unique) = *index;
     let index_name = index_name.to_string();
-    let column_names = index_columns.to_vec();
     database
         .execute_mut("ORM CREATE INDEX", &[], move |binder, arena| {
             let mut input = binder.bind_create_index_source(table_name, arena)?;
+            let table_id = binder.context.table_id(table_name)?;
             let schema = input.output_schema(arena).clone();
-            let mut columns = Vec::with_capacity(column_names.len());
-            for column_name in column_names {
+            let key_parts = index_columns.iter().copied().map(|column_name| {
                 let column = schema
                     .iter()
                     .copied()
                     .find(|column| arena.column(*column).name() == column_name)
                     .ok_or_else(|| DatabaseError::column_not_found(column_name.to_string()))?;
-                columns.push(column);
-            }
-            binder.bind_create_index(
-                table_name,
+                Ok((column, arena.column(column).datatype().clone().into()))
+            });
+            CreateIndexOperator::build(
+                table_id,
                 index_name,
-                columns,
+                key_parts,
                 if_not_exists,
                 unique,
                 input,
@@ -497,8 +485,8 @@ async fn execute_create_index<S: Storage>(
 }
 
 #[maybe_async]
-async fn execute_create_view<S: Storage, F>(
-    database: &mut Database<S>,
+async fn execute_create_view<S: Storage, D: SqlDialect, F>(
+    database: &mut Database<S, D>,
     view_name: &str,
     build: F,
     or_replace: bool,
@@ -534,22 +522,22 @@ where
 }
 
 #[maybe_async]
-async fn execute_drop_view<S: Storage>(
-    database: &mut Database<S>,
+async fn execute_drop_view<S: Storage, D: SqlDialect>(
+    database: &mut Database<S, D>,
     view_name: &str,
     if_exists: bool,
 ) -> Result<(), DatabaseError> {
     let view_name = view_name.to_string();
     database
         .execute_mut("ORM DROP VIEW", &[], move |binder, _| {
-            binder.bind_drop_view(vec![view_name.as_str().into()], if_exists)
+            binder.bind_drop_view(view_name.as_str().into(), if_exists)
         })
         .await
 }
 
 #[maybe_async]
-async fn execute_change_column<S: Storage>(
-    database: &mut Database<S>,
+async fn execute_change_column<S: Storage, D: SqlDialect>(
+    database: &mut Database<S, D>,
     table_name: &'static str,
     old_column_name: &str,
     new_column_name: &str,
@@ -571,7 +559,6 @@ async fn execute_change_column<S: Storage>(
                 old_column_name,
                 new_column_name,
                 data_type,
-                crate::planner::operator::alter_table::change_column::DisplayTypeChange::Keep,
                 default_change,
                 not_null_change,
             )
@@ -580,8 +567,8 @@ async fn execute_change_column<S: Storage>(
 }
 
 #[maybe_async]
-async fn execute_drop_column<S: Storage>(
-    database: &mut Database<S>,
+async fn execute_drop_column<S: Storage, D: SqlDialect>(
+    database: &mut Database<S, D>,
     table_name: &'static str,
     column_name: &str,
 ) -> Result<(), DatabaseError> {
@@ -594,22 +581,22 @@ async fn execute_drop_column<S: Storage>(
 }
 
 #[maybe_async]
-async fn execute_add_column<S: Storage>(
-    database: &mut Database<S>,
+async fn execute_add_column<S: Storage, D: SqlDialect>(
+    database: &mut Database<S, D>,
     table_name: &'static str,
     field: &OrmField,
 ) -> Result<(), DatabaseError> {
     let field = field.clone();
     database
         .execute_mut("ORM ADD COLUMN", &[], move |binder, arena| {
-            binder.bind_add_column(table_name, field.to_column_catalog(arena)?, false, None)
+            binder.bind_add_column(table_name, field.to_column_catalog(arena)?, false)
         })
         .await
 }
 
 #[maybe_async]
-async fn execute_drop_index<S: Storage>(
-    database: &mut Database<S>,
+async fn execute_drop_index<S: Storage, D: SqlDialect>(
+    database: &mut Database<S, D>,
     table_name: &'static str,
     index_name: &str,
     if_exists: bool,
@@ -623,14 +610,14 @@ async fn execute_drop_index<S: Storage>(
 }
 
 #[maybe_async]
-async fn execute_drop_table<S: Storage>(
-    database: &mut Database<S>,
+async fn execute_drop_table<S: Storage, D: SqlDialect>(
+    database: &mut Database<S, D>,
     table_name: &'static str,
     if_exists: bool,
 ) -> Result<(), DatabaseError> {
     database
         .execute_mut("ORM DROP TABLE", &[], move |binder, _| {
-            binder.bind_drop_table(vec![table_name.into()], if_exists)
+            binder.bind_drop_table(table_name.into(), if_exists)
         })
         .await
 }

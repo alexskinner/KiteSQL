@@ -127,27 +127,37 @@ pub(crate) fn compare_sort_keys<'a>(
         },
     ) in left.zip(right).zip(sort_fields.iter())
     {
-        let null_ordering = if *nulls_first {
-            Ordering::Greater
-        } else {
-            Ordering::Less
-        };
-        let ordering = match (value_1.is_null(), value_2.is_null()) {
-            (false, true) => null_ordering,
-            (true, false) => null_ordering.reverse(),
-            _ => {
-                let mut ordering = value_1.partial_cmp(value_2).unwrap_or(Ordering::Equal);
-                if !*asc {
-                    ordering = ordering.reverse();
-                }
-                ordering
-            }
-        };
+        let ordering = compare_sort_values(value_1, value_2, *asc, *nulls_first);
         if ordering != Ordering::Equal {
             return ordering;
         }
     }
     Ordering::Equal
+}
+
+pub(crate) fn compare_sort_values(
+    value_1: &DataValue,
+    value_2: &DataValue,
+    asc: bool,
+    nulls_first: bool,
+) -> Ordering {
+    let null_ordering = if nulls_first {
+        Ordering::Greater
+    } else {
+        Ordering::Less
+    };
+    match (value_1.is_null(), value_2.is_null()) {
+        (false, true) => null_ordering,
+        (true, false) => null_ordering.reverse(),
+        _ => {
+            let ordering = value_1.partial_cmp(value_2).unwrap_or(Ordering::Equal);
+            if asc {
+                ordering
+            } else {
+                ordering.reverse()
+            }
+        }
+    }
 }
 
 pub(crate) struct SortTuple {
@@ -235,6 +245,7 @@ mod test {
     use crate::catalog::{ColumnCatalog, ColumnDesc};
     use crate::errors::DatabaseError;
     use crate::execution::dql::sort::{sort_tuples, NullableVec, SortTuple};
+    use crate::execution::ExecArena;
     use crate::expression::ScalarExpression;
     use crate::planner::operator::sort::SortField;
     use crate::planner::{ExecMetaArena, PlanArena};
@@ -304,7 +315,12 @@ mod test {
             }],
         };
         let mut exec_buffer = crate::execution::ExecBuffer::default();
-        let mut exec_arena = crate::execution::ExecArena::new(cache, &transaction);
+        let functions = (
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+        );
+        let mut exec_arena = ExecArena::new(cache, functions, &transaction);
         let mut arena = crate::execution::ExecContext::new(&mut exec_buffer, &mut exec_arena);
         // Select the memory executor explicitly even when the spill feature is enabled.
         let mut root = <Sort as ReadExecutor>::into_executor((&op, &plan), &mut arena, &metadata);

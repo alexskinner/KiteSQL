@@ -558,23 +558,17 @@ where
             )?;
         }
 
+        let output_exprs = self
+            .select_list
+            .iter()
+            .chain(having_orderby.0.iter())
+            .chain(having_orderby.1.iter().flatten().map(|field| &field.expr));
+        self.binder
+            .append_key_dependent_group_by_exprs(output_exprs, self.arena)?;
+
         if !self.binder.context.agg_calls.is_empty()
             || !self.binder.context.group_by_exprs.is_empty()
         {
-            if self.binder.context.group_by_exprs.is_empty() {
-                let exprs = self
-                    .select_list
-                    .iter()
-                    .chain(having_orderby.0.iter())
-                    .chain(
-                        having_orderby
-                            .1
-                            .iter()
-                            .flat_map(|fields| fields.iter().map(|field| &field.expr)),
-                    );
-                self.binder
-                    .validate_ungrouped_aggregate_exprs(exprs, self.arena)?;
-            }
             if self
                 .binder
                 .context
@@ -824,16 +818,7 @@ where
                         .ok_or_else(|| DatabaseError::column_not_found(name.to_string()))?,
                 );
             }
-            plan = binder.bind_insert_query(
-                crate::binder::insert::InsertQueryParams {
-                    table_name,
-                    input_plan: plan,
-                    targets: &targets,
-                    is_overwrite: false,
-                    on_duplicate_key_update: None,
-                },
-                arena,
-            )?;
+            plan = binder.bind_insert_query(table_name, plan, &targets, false, arena)?;
         }
 
         Ok(BindPlanComplete { plan })
@@ -1282,10 +1267,6 @@ impl<'a: 'b, 'b, T: StorageTransaction, A: AsRef<[(usize, LogicalType)]>> Binder
             }
         };
 
-        let primary_key_len = match &source {
-            Source::Table(table) => table.primary_keys().len(),
-            Source::View(_) | Source::Schema(_) => 0,
-        };
         let source = if let Some(alias) = alias {
             plan = self.bind_alias(
                 plan,
@@ -1298,29 +1279,8 @@ impl<'a: 'b, 'b, T: StorageTransaction, A: AsRef<[(usize, LogicalType)]>> Binder
         } else {
             source
         };
-        // An alias keeps each column's descriptor, so the key is read from the bound columns:
-        // that is the identity `alias.column` references carry, which tells self-joins apart.
-        let mut primary_key = Vec::with_capacity(primary_key_len);
-        if primary_key_len > 0 {
-            primary_key.extend(
-                source
-                    .schema()
-                    .iter()
-                    .copied()
-                    .filter(|column| arena.column(*column).desc().is_primary()),
-            );
-            if primary_key.len() != primary_key_len {
-                primary_key.clear();
-            }
-        }
-        self.context.add_keyed_bound_source(
-            table_name.into(),
-            table_alias,
-            join_type,
-            source,
-            primary_key,
-            arena,
-        );
+        self.context
+            .add_bound_source(table_name.into(), table_alias, join_type, source, arena);
         Ok(plan)
     }
 
@@ -2009,10 +1969,6 @@ impl<'a: 'b, 'b, T: StorageTransaction, A: AsRef<[(usize, LogicalType)]>> Binder
         sort_fields: Vec<SortField>,
         arena: &mut PlanArena,
     ) -> Result<LogicalPlan, DatabaseError> {
-        let mut sort_fields = sort_fields;
-        for field in sort_fields.iter_mut() {
-            Self::binary_text_operands(std::slice::from_mut(&mut field.expr), arena)?;
-        }
         let children = self.bind_scalar_queries(children, &[QueryBindStep::Sort], arena)?;
         self.context.step(QueryBindStep::Sort);
         Ok(LogicalPlan::new(

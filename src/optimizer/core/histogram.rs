@@ -155,10 +155,8 @@ impl HistogramBuilder {
         hll_precision: u8,
     ) -> Result<Self, DatabaseError> {
         let mut meta = HistogramMetaBuilder::new(hll_precision)?;
-        if let LogicalType::Tuple(fields) = &index_meta.value_ty {
-            for _ in 1..fields.len() {
-                meta.hlls.push(HyperLogLog::with_precision(hll_precision)?);
-            }
+        for _ in 1..index_meta.value_ty.len() {
+            meta.hlls.push(HyperLogLog::with_precision(hll_precision)?);
         }
         Ok(Self {
             index_id: index_meta.id,
@@ -202,8 +200,6 @@ impl HistogramBuilder {
         }
 
         let values_len = self.meta.values_len;
-        // A small or empty index gets one bucket per value (none when empty) instead of
-        // failing the whole ANALYZE: MySQL's ANALYZE TABLE works on any table.
         let number_of_buckets = number_of_buckets.min(values_len);
 
         let HistogramBuilder {
@@ -913,7 +909,7 @@ mod tests {
             column_ids: vec![1],
             table_id: 0,
             pk_ty: LogicalType::Integer,
-            value_ty: LogicalType::Integer,
+            value_ty: vec![LogicalType::Integer.into()],
             name: "pk_c1".to_string(),
             ty: IndexType::PrimaryKey { is_multiple: false },
         }
@@ -921,10 +917,53 @@ mod tests {
 
     fn tuple_index_meta(len: usize) -> IndexMeta {
         IndexMeta {
-            value_ty: LogicalType::Tuple(vec![LogicalType::Integer; len]),
+            value_ty: vec![LogicalType::Integer.into(); len],
             ty: IndexType::PrimaryKey { is_multiple: true },
             ..index_meta()
         }
+    }
+
+    #[test]
+    fn histogram_buckets_are_capped_by_non_null_samples() -> Result<(), DatabaseError> {
+        let build = |values: &[DataValue]| {
+            let mut builder = HistogramBuilder::new(
+                &index_meta(),
+                DEFAULT_STATISTICS_RELATIVE_ERROR,
+                DEFAULT_HLL_PRECISION,
+            )?;
+            for value in values {
+                builder.append(value.clone())?;
+            }
+            builder.build(10)
+        };
+        let (histogram, _, _) =
+            build(&[DataValue::Int32(1), DataValue::Int32(2), DataValue::Null])?;
+        assert_eq!(histogram.buckets_len(), 2);
+        assert!(histogram.buckets().iter().all(|bucket| bucket.count == 1));
+
+        for values in [&[][..], &[DataValue::Null, DataValue::Null][..]] {
+            let (histogram, sketch, top_n) = build(values)?;
+            assert!(histogram.buckets().is_empty());
+            assert_eq!(histogram.null_count(), values.len());
+            let count = |range| histogram.collect_count(&[range], &sketch, &top_n, &mut Vec::new());
+            assert_eq!(count(Range::Eq(DataValue::Null.into()))?, values.len());
+            assert_eq!(count(Range::Eq(DataValue::Int32(1).into()))?, 0);
+            assert_eq!(
+                count(Range::Scope {
+                    min: Bound::Unbounded,
+                    max: Bound::Excluded(DataValue::Null.into()),
+                })?,
+                0
+            );
+            assert_eq!(
+                count(Range::Scope {
+                    min: Bound::Unbounded,
+                    max: Bound::Unbounded,
+                })?,
+                values.len()
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -955,8 +994,6 @@ mod tests {
 
         builder.append(DataValue::Null)?;
         builder.append(DataValue::Null)?;
-
-        // assert!(matches!(builder.build(10), Err(DataBaseError::TooManyBuckets)));
 
         let (histogram, _, _) = builder.build(5)?;
 
@@ -2021,49 +2058,6 @@ mod tests {
             Some(1)
         );
 
-        Ok(())
-    }
-
-    #[test]
-    fn histogram_buckets_are_capped_by_non_null_samples() -> Result<(), DatabaseError> {
-        let build = |values: &[DataValue]| {
-            let mut builder = HistogramBuilder::new(
-                &index_meta(),
-                DEFAULT_STATISTICS_RELATIVE_ERROR,
-                DEFAULT_HLL_PRECISION,
-            )?;
-            for value in values {
-                builder.append(value.clone())?;
-            }
-            builder.build(10)
-        };
-        let (histogram, _, _) =
-            build(&[DataValue::Int32(1), DataValue::Int32(2), DataValue::Null])?;
-        assert_eq!(histogram.buckets_len(), 2);
-        assert!(histogram.buckets().iter().all(|bucket| bucket.count == 1));
-
-        for values in [&[][..], &[DataValue::Null, DataValue::Null][..]] {
-            let (histogram, sketch, top_n) = build(values)?;
-            assert!(histogram.buckets().is_empty());
-            assert_eq!(histogram.null_count(), values.len());
-            let count = |range| histogram.collect_count(&[range], &sketch, &top_n, &mut Vec::new());
-            assert_eq!(count(Range::Eq(DataValue::Null.into()))?, values.len());
-            assert_eq!(count(Range::Eq(DataValue::Int32(1).into()))?, 0);
-            assert_eq!(
-                count(Range::Scope {
-                    min: Bound::Unbounded,
-                    max: Bound::Excluded(DataValue::Null.into()),
-                })?,
-                0
-            );
-            assert_eq!(
-                count(Range::Scope {
-                    min: Bound::Unbounded,
-                    max: Bound::Unbounded,
-                })?,
-                values.len()
-            );
-        }
         Ok(())
     }
 }

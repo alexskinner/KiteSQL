@@ -873,7 +873,7 @@ mod tests {
         );
         assert!(matches!(
             arena.expression(predicate).eval(&arena, Some(&unmatched)),
-            Err(DatabaseError::InvalidValue(_))
+            Err(DatabaseError::ParseBool(_))
         ));
         Ok(())
     }

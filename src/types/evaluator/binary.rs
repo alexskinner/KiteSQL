@@ -310,14 +310,6 @@ pub fn binary_create(
                 binary_pos(BINARY_UTF8_BASE, UTF8_NOT_LIKE_OFFSET),
                 BinaryEvaluatorParams::Like { escape_char },
             )),
-            BinaryOperator::ILike(escape_char) => Ok(BinaryEvaluatorRef::new(
-                binary_pos(BINARY_UTF8_BASE, UTF8_LIKE_OFFSET),
-                BinaryEvaluatorParams::ILike { escape_char },
-            )),
-            BinaryOperator::NotILike(escape_char) => Ok(BinaryEvaluatorRef::new(
-                binary_pos(BINARY_UTF8_BASE, UTF8_NOT_LIKE_OFFSET),
-                BinaryEvaluatorParams::ILike { escape_char },
-            )),
             _ => Err(DatabaseError::UnsupportedBinaryOperator(ty.clone(), op)),
         },
         LogicalType::SqlNull => unit_binary_ref(BINARY_SQL_NULL),
@@ -336,6 +328,7 @@ pub fn binary_create(
             }
             _ => Err(DatabaseError::UnsupportedBinaryOperator(ty.clone(), op)),
         },
+        LogicalType::Any => Err(DatabaseError::UnsupportedBinaryOperator(ty.clone(), op)),
     }
 }
 
@@ -507,24 +500,18 @@ pub(crate) fn eval_binary(
         x if x == binary_pos(BINARY_UTF8_BASE, UTF8_NOT_EQ_OFFSET) => {
             utf8_not_eq_binary_eval(left, right)
         }
-        x if x == binary_pos(BINARY_UTF8_BASE, UTF8_LIKE_OFFSET) => match params {
-            BinaryEvaluatorParams::Like { escape_char } => {
-                utf8_like_binary_eval(*escape_char, left, right)
-            }
-            BinaryEvaluatorParams::ILike { escape_char } => {
-                utf8_ilike_binary_eval(*escape_char, left, right)
-            }
-            BinaryEvaluatorParams::Unit => unreachable!(),
-        },
-        x if x == binary_pos(BINARY_UTF8_BASE, UTF8_NOT_LIKE_OFFSET) => match params {
-            BinaryEvaluatorParams::Like { escape_char } => {
-                utf8_not_like_binary_eval(*escape_char, left, right)
-            }
-            BinaryEvaluatorParams::ILike { escape_char } => {
-                utf8_not_ilike_binary_eval(*escape_char, left, right)
-            }
-            BinaryEvaluatorParams::Unit => unreachable!(),
-        },
+        x if x == binary_pos(BINARY_UTF8_BASE, UTF8_LIKE_OFFSET) => {
+            let BinaryEvaluatorParams::Like { escape_char } = params else {
+                unreachable!()
+            };
+            utf8_like_binary_eval(*escape_char, left, right)
+        }
+        x if x == binary_pos(BINARY_UTF8_BASE, UTF8_NOT_LIKE_OFFSET) => {
+            let BinaryEvaluatorParams::Like { escape_char } = params else {
+                unreachable!()
+            };
+            utf8_not_like_binary_eval(*escape_char, left, right)
+        }
         BINARY_SQL_NULL => null_binary_eval(left, right),
         x if x == binary_pos(BINARY_TUPLE_BASE, TUPLE_EQ_OFFSET) => {
             tuple_eq_binary_eval(left, right)
@@ -613,8 +600,7 @@ macro_rules! numeric_binary_evaluator_definition {
                 Ok(match (left, right) {
                     ($compute_type(v1), $compute_type(v2)) => {
                         if *v2 == 0 {
-                            $crate::diagnostics::division_by_zero()?;
-                            return Ok($crate::types::value::DataValue::Null);
+                            return Err($crate::errors::DatabaseError::InvalidValue("division by zero".into()));
                         }
                         $compute_type(v1.checked_div(*v2).ok_or($crate::errors::DatabaseError::OverFlow)?)
                     },
@@ -702,10 +688,7 @@ macro_rules! numeric_binary_evaluator_definition {
             ) -> Result<$crate::types::value::DataValue, $crate::errors::DatabaseError> {
                 Ok(match (left, right) {
                     // Integer remainder by zero would panic; report NULL like division.
-                    ($compute_type(_), $compute_type(v2)) if *v2 == 0 => {
-                        $crate::diagnostics::modulo_by_zero();
-                        $crate::types::value::DataValue::Null
-                    }
+                    ($compute_type(_), $compute_type(v2)) if *v2 == 0 => $crate::types::value::DataValue::Null,
                     ($compute_type(v1), $compute_type(v2)) => $compute_type(v1.wrapping_rem(*v2)),
                     ($compute_type(_), $crate::types::value::DataValue::Null)
                     | ($crate::types::value::DataValue::Null, $compute_type(_))

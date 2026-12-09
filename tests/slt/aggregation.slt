@@ -139,8 +139,82 @@ select group_concat(v), group_concat(distinct id % 2) from ss;
 ----
 10,x 1,0
 
+# MySQL's SEPARATOR clause sets the separator; a NULL one joins with nothing.
+query TTTT
+select group_concat(v separator ';'), group_concat(distinct id % 2 separator ''),
+       group_concat(v separator 'ab'), group_concat(v separator null) from ss;
+----
+10;x 10 10abx 10x
+
+query T
+select group_concat(v separator ';') from ss where id > 2;
+----
+NULL
+
+# SQLite's second argument is the separator too.
+query TT
+select group_concat(v, ';'), group_concat(v, null) from ss;
+----
+10;x 10x
+
+# As in SQLite, DISTINCT allows no second argument; SEPARATOR still works with it.
+statement error
+select group_concat(distinct v, ';') from ss;
+
+statement error
+select group_concat(v, ';' separator ',') from ss;
+
+statement error
+select sum(id separator ';') from ss;
+
+statement error
+select group_concat(v limit 1) from ss;
+
 statement ok
 drop table ss;
+
+# ORDER BY in group_concat() orders the values within each group.
+statement ok
+create table gc_order(id int primary key, g int, x varchar, k int);
+
+statement ok
+create index gc_order_g on gc_order (g);
+
+statement ok
+insert into gc_order values (1, 1, 'a', 3), (2, 1, 'b', 1), (3, 2, 'c', 2), (4, 2, 'b', 0), (5, 2, null, 4);
+
+# DISTINCT keeps the first of equal values in that order, as in SQLite.
+query TTTT
+select group_concat(x order by k), group_concat(distinct x order by k desc),
+       group_concat(x order by k separator '-'), group_concat(x, '|' order by k desc) from gc_order;
+----
+b,b,c,a a,c,b b-b-c-a a|c|b|b
+
+query TT
+select group_concat(id order by x desc, id), group_concat(id order by x nulls first, id desc) from gc_order;
+----
+3,2,4,1,5 5,1,4,2,3
+
+query IT
+select g, group_concat(x order by k desc) from gc_order group by g order by g;
+----
+1 a,b
+2 c,b
+
+# The other aggregates take ORDER BY, which cannot change their results.
+query II
+select count(x order by k), sum(id order by k desc) from gc_order;
+----
+4 15
+
+statement error
+select abs(id order by k) from gc_order;
+
+statement error
+select group_concat(x order by k) over () from gc_order;
+
+statement ok
+drop table gc_order;
 
 # Aggregates, including SELECT aliases containing aggregates, cannot run in WHERE.
 statement error agg miss: aggregate functions are not allowed in WHERE
@@ -223,53 +297,17 @@ select count(*), count(distinct '*'), count(distinct v) from avg_distinct_test;
 statement ok
 drop table avg_distinct_test;
 
-# An aggregate query without GROUP BY is one group: a bare column next to an aggregate
-# names no single value and is rejected, as the GROUP BY check rejects it.
+# AVG of DECIMAL values is divided exactly, as a DECIMAL; of integers, as a DOUBLE.
 statement ok
-create table bare_agg (id int primary key, a int, c decimal(10,2))
-
-statement ok
-insert into bare_agg values (1, 1, 1.25), (2, 2, 2.25)
-
-statement error must appear in the GROUP BY clause or be used in an aggregate function
-select a, max(c) from bare_agg
-
-statement error must appear in the GROUP BY clause or be used in an aggregate function
-select max(c), a from bare_agg
-
-statement error must appear in the GROUP BY clause or be used in an aggregate function
-select a + max(c) from bare_agg
-
-statement error must appear in the GROUP BY clause or be used in an aggregate function
-select count(*), id, 123 from bare_agg where false
-
-statement error must appear in the GROUP BY clause or be used in an aggregate function
-select max(c) from bare_agg having a > 0
-
-statement error must appear in the GROUP BY clause or be used in an aggregate function
-select max(c) from bare_agg order by a
-
-query RIIT
-select max(c) + 1, count(*), 123, 'abc' from bare_agg
-----
-3.25 2 123 abc
-
-query R
-select max(c) from bare_agg having max(c) > 2
-----
-2.25
-
-query IR rowsort
-select a, (select max(b2.c) + bare_agg.a from bare_agg b2) from bare_agg
-----
-1 3.25
-2 4.25
-
-query IR rowsort
-select a, max(c) from bare_agg group by a
-----
-1 1.25
-2 2.25
+create table avg_decimal_test (id int primary key, d decimal(10, 2), n int)
 
 statement ok
-drop table bare_agg
+insert into avg_decimal_test values (1, 1, 1), (2, 2, 2), (3, 2, 2)
+
+query TR
+select avg(d), avg(n) from avg_decimal_test
+----
+1.6666666666666666666666666667 1.6666666666666667
+
+statement ok
+drop table avg_decimal_test

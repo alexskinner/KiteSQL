@@ -18,14 +18,14 @@ use crate::planner::PlanArena;
 
 use crate::errors::DatabaseError;
 use crate::expression::function::scala::ScalarFunction;
-use crate::expression::{BinaryOperator, ScalarExpression, TrimWhereField, TypeCast};
+use crate::expression::{BinaryOperator, ScalarExpression, TrimWhereField};
 use crate::planner::MetaArena;
 use crate::types::evaluator::binary_create;
 use crate::types::tuple::{Input, InputRef};
 use crate::types::value::{DataValue, Utf8Type};
 use crate::types::{CharLengthUnits, LogicalType};
 use std::borrow::Cow;
-use std::cmp;
+use std::iter::once;
 
 macro_rules! eval_to_num {
     ($num_expr:expr, $arena:expr, $tuple:expr) => {
@@ -197,52 +197,31 @@ impl ScalarExpression {
                     arena.expression(*expr).eval(arena, tuple)?,
                     &LogicalType::Varchar(None, CharLengthUnits::Characters),
                 )?;
-                if let Some(string) = value.utf8() {
-                    let chars: Vec<char> = string.chars().collect();
-                    let len = chars.len() as i32;
-
-                    let start = if let Some(from_expr) = from_expr {
-                        let from = eval_to_num!(from_expr, arena, tuple);
-                        if from == 0 {
-                            return Ok(Cow::Owned(DataValue::Utf8 {
-                                value: "".into(),
-                                ty: Utf8Type::Variable(None),
-                                unit: CharLengthUnits::Characters,
-                            }));
-                        } else if from > 0 {
-                            from - 1
+                if let Some(mut string) = value.utf8() {
+                    if let Some(from_expr) = from_expr {
+                        let from = eval_to_num!(from_expr, arena, tuple).saturating_sub(1);
+                        // Keep wrapping negative offsets, counting the end boundary as a position.
+                        let from = if from < 0 {
+                            i64::from(from).rem_euclid(string.chars().count() as i64 + 1) as usize
                         } else {
-                            len + from
+                            from as usize
+                        };
+                        let Some(start) = string
+                            .char_indices()
+                            .map(|(byte, _)| byte)
+                            .chain(once(string.len()))
+                            .nth(from)
+                        else {
+                            return Ok(Cow::Owned(DataValue::Null));
+                        };
+                        string = &string[start..];
+                    }
+                    if let Some(for_expr) = for_expr {
+                        let len = eval_to_num!(for_expr, arena, tuple) as usize;
+                        if let Some((end, _)) = string.char_indices().nth(len) {
+                            string = &string[..end];
                         }
-                    } else {
-                        0
-                    };
-
-                    if start < 0 || start >= len {
-                        return Ok(Cow::Owned(DataValue::Utf8 {
-                            value: "".into(),
-                            ty: Utf8Type::Variable(None),
-                            unit: CharLengthUnits::Characters,
-                        }));
                     }
-
-                    let length = if let Some(for_expr) = for_expr {
-                        eval_to_num!(for_expr, arena, tuple)
-                    } else {
-                        len - start
-                    };
-
-                    if length < 1 {
-                        return Ok(Cow::Owned(DataValue::Utf8 {
-                            value: "".into(),
-                            ty: Utf8Type::Variable(None),
-                            unit: CharLengthUnits::Characters,
-                        }));
-                    }
-
-                    let start_usize = start as usize;
-                    let end = cmp::min(start_usize + length as usize, chars.len());
-                    let string: String = chars[start_usize..end].iter().collect();
 
                     Ok(Cow::Owned(DataValue::Utf8 {
                         value: string.into(),
@@ -257,34 +236,13 @@ impl ScalarExpression {
                 let varchar = LogicalType::Varchar(None, CharLengthUnits::Characters);
                 let pattern = cast_cow(arena.expression(*expr).eval(arena, tuple)?, &varchar)?;
                 let string = cast_cow(arena.expression(*in_expr).eval(arena, tuple)?, &varchar)?;
-
-                match (pattern.utf8(), string.utf8()) {
-                    (Some(needle), Some(haystack)) => {
-                        if needle.is_empty() {
-                            return Ok(Cow::Owned(DataValue::Int32(1)));
-                        }
-
-                        let fold_char = |c: char| -> char {
-                            let mut lower = c.to_lowercase();
-                            match (lower.next(), lower.next()) {
-                                (Some(single), None) => single,
-                                _ => c,
-                            }
-                        };
-
-                        let needle_chars: Vec<char> = needle.chars().map(fold_char).collect();
-                        let haystack_chars: Vec<char> = haystack.chars().map(fold_char).collect();
-
-                        let pos = haystack_chars
-                            .windows(needle_chars.len())
-                            .position(|window| window == needle_chars.as_slice())
-                            .map(|idx| idx as i32 + 1)
-                            .unwrap_or(0);
-
-                        Ok(Cow::Owned(DataValue::Int32(pos)))
-                    }
-                    _ => Ok(Cow::Owned(DataValue::Null)),
-                }
+                let string = string.utf8().unwrap_or("");
+                let position = match string.find(pattern.utf8().unwrap_or("")) {
+                    Some(byte) => i32::try_from(string[..byte].chars().count() + 1)
+                        .map_err(|_| DatabaseError::OverFlow)?,
+                    None => 0,
+                };
+                Ok(Cow::Owned(DataValue::Int32(position)))
             }
             ScalarExpression::Trim {
                 expr,
@@ -302,11 +260,10 @@ impl ScalarExpression {
                             arena.expression(*trim_what_expr).eval(arena, tuple)?,
                             &LogicalType::Varchar(None, CharLengthUnits::Characters),
                         )?;
-                        // TRIM(NULL FROM s) is NULL, like every other NULL operand
-                        let Some(what) = value.utf8() else {
+                        let Some(trim_what_str) = value.utf8() else {
                             return Ok(Cow::Owned(DataValue::Null));
                         };
-                        trim_what = what.to_owned();
+                        trim_what = trim_what_str.to_owned();
                     }
                     let string_trimmed = trim_string(string, &trim_what, *trim_where);
 
@@ -332,17 +289,7 @@ impl ScalarExpression {
                     Some(tuple) => inner.eval(args, arena, Some(&InputRef(tuple)))?,
                     None => inner.eval(args, arena, None)?,
                 };
-                if inner.accepts_any_args() {
-                    let arg_types: Vec<LogicalType> = args
-                        .iter()
-                        .map(|arg| arena.expression(*arg).return_type(arena).into_owned())
-                        .collect();
-                    value
-                        .cast(&inner.return_type_for(&arg_types))
-                        .map(Cow::Owned)
-                } else {
-                    value.cast(inner.return_type()).map(Cow::Owned)
-                }
+                value.cast(inner.return_type()).map(Cow::Owned)
             }
             ScalarExpression::Empty => unreachable!(),
             ScalarExpression::If {
@@ -500,6 +447,26 @@ mod tests {
                 binary_create(Cow::Owned(LogicalType::Integer), BinaryOperator::Eq).unwrap(),
             ),
         })
+    }
+
+    #[test]
+    fn substring_start_boundaries() -> Result<(), DatabaseError> {
+        let table_arena = TableArenaCell::default();
+        let mut arena = PlanArena::new(&table_arena);
+        let expr = arena.alloc_expression(ScalarExpression::from("中文abc"));
+        for (start, expected) in [(-10, Some("文abc")), (6, Some("")), (7, None)] {
+            let from_expr = Some(arena.alloc_expression(ScalarExpression::from(start)));
+            let substring = ScalarExpression::SubString {
+                expr,
+                from_expr,
+                for_expr: None,
+            };
+            assert_eq!(
+                substring.eval::<[DataValue]>(&arena, None)?.utf8(),
+                expected
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -707,29 +674,40 @@ mod tests {
     }
 
     #[test]
-    fn trim_with_null_trim_character_is_null() -> Result<(), DatabaseError> {
+    fn trim_with_null_operand_is_null() -> Result<(), DatabaseError> {
         let table_arena = TableArenaCell::default();
         let mut arena = PlanArena::new(&table_arena);
-        let text = arena.alloc_expression(ScalarExpression::Constant(DataValue::from(
-            "kate".to_string(),
-        )));
-        let null = arena.alloc_expression(ScalarExpression::Constant(DataValue::Null));
-        for trim_where in [
-            None,
-            Some(TrimWhereField::Leading),
-            Some(TrimWhereField::Trailing),
-        ] {
-            let expr = arena.alloc_expression(ScalarExpression::Trim {
-                expr: text,
-                trim_what_expr: Some(null),
-                trim_where,
+        let cases = [
+            (
+                DataValue::from("xhellox".to_string()),
+                DataValue::from("x".to_string()),
+                Some("hello"),
+            ),
+            (
+                DataValue::from("xhellox".to_string()),
+                DataValue::Null,
+                None,
+            ),
+            (DataValue::Null, DataValue::from("x".to_string()), None),
+            (DataValue::Null, DataValue::Null, None),
+        ];
+        for (value, trim_what, expected) in cases {
+            let expr = arena.alloc_expression(value.into());
+            let trim_what_expr = Some(arena.alloc_expression(trim_what.into()));
+            let trim = arena.alloc_expression(ScalarExpression::Trim {
+                expr,
+                trim_what_expr,
+                trim_where: None,
             });
+            let expected =
+                expected.map_or(DataValue::Null, |value| DataValue::from(value.to_string()));
+
             assert_eq!(
                 arena
-                    .expression(expr)
+                    .expression(trim)
                     .eval::<crate::types::tuple::Tuple>(&arena, None)?
                     .into_owned(),
-                DataValue::Null
+                expected
             );
         }
         Ok(())
@@ -752,312 +730,6 @@ mod tests {
         );
         assert_eq!(trim_string("ababhelloab", "ab", None), "hello");
         assert_eq!(trim_string("hello", "", None), "hello");
-    }
-
-    #[test]
-    fn substring_multibyte_characters() -> Result<(), DatabaseError> {
-        let table_arena = TableArenaCell::default();
-        let mut arena = PlanArena::new(&table_arena);
-
-        let text = arena.alloc_expression(ScalarExpression::Constant(DataValue::Utf8 {
-            value: "中文abc".into(),
-            ty: Utf8Type::Variable(None),
-            unit: CharLengthUnits::Characters,
-        }));
-
-        let from_2 = arena.alloc_expression(ScalarExpression::Constant(DataValue::Int32(2)));
-        let len_2 = arena.alloc_expression(ScalarExpression::Constant(DataValue::Int32(2)));
-
-        let expr = arena.alloc_expression(ScalarExpression::SubString {
-            expr: text,
-            from_expr: Some(from_2),
-            for_expr: Some(len_2),
-        });
-
-        let result = arena
-            .expression(expr)
-            .eval::<crate::types::tuple::Tuple>(&arena, None)?
-            .into_owned();
-
-        assert_eq!(
-            result,
-            DataValue::Utf8 {
-                value: "文a".into(),
-                ty: Utf8Type::Variable(None),
-                unit: CharLengthUnits::Characters,
-            }
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn substring_emoji() -> Result<(), DatabaseError> {
-        let table_arena = TableArenaCell::default();
-        let mut arena = PlanArena::new(&table_arena);
-
-        let text = arena.alloc_expression(ScalarExpression::Constant(DataValue::Utf8 {
-            value: "🔥test".into(),
-            ty: Utf8Type::Variable(None),
-            unit: CharLengthUnits::Characters,
-        }));
-
-        let from_2 = arena.alloc_expression(ScalarExpression::Constant(DataValue::Int32(2)));
-
-        let expr = arena.alloc_expression(ScalarExpression::SubString {
-            expr: text,
-            from_expr: Some(from_2),
-            for_expr: None,
-        });
-
-        let result = arena
-            .expression(expr)
-            .eval::<crate::types::tuple::Tuple>(&arena, None)?
-            .into_owned();
-
-        assert_eq!(
-            result,
-            DataValue::Utf8 {
-                value: "test".into(),
-                ty: Utf8Type::Variable(None),
-                unit: CharLengthUnits::Characters,
-            }
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn position_multibyte_characters() -> Result<(), DatabaseError> {
-        let table_arena = TableArenaCell::default();
-        let mut arena = PlanArena::new(&table_arena);
-
-        let pattern = arena.alloc_expression(ScalarExpression::Constant(DataValue::Utf8 {
-            value: "文".into(),
-            ty: Utf8Type::Variable(None),
-            unit: CharLengthUnits::Characters,
-        }));
-
-        let text = arena.alloc_expression(ScalarExpression::Constant(DataValue::Utf8 {
-            value: "中文abc".into(),
-            ty: Utf8Type::Variable(None),
-            unit: CharLengthUnits::Characters,
-        }));
-
-        let expr = arena.alloc_expression(ScalarExpression::Position {
-            expr: pattern,
-            in_expr: text,
-        });
-
-        let result = arena
-            .expression(expr)
-            .eval::<crate::types::tuple::Tuple>(&arena, None)?
-            .into_owned();
-
-        assert_eq!(result, DataValue::Int32(2));
-
-        Ok(())
-    }
-
-    #[test]
-    fn position_ascii_unchanged() -> Result<(), DatabaseError> {
-        let table_arena = TableArenaCell::default();
-        let mut arena = PlanArena::new(&table_arena);
-
-        let pattern = arena.alloc_expression(ScalarExpression::Constant(DataValue::Utf8 {
-            value: "world".into(),
-            ty: Utf8Type::Variable(None),
-            unit: CharLengthUnits::Characters,
-        }));
-
-        let text = arena.alloc_expression(ScalarExpression::Constant(DataValue::Utf8 {
-            value: "hello world".into(),
-            ty: Utf8Type::Variable(None),
-            unit: CharLengthUnits::Characters,
-        }));
-
-        let expr = arena.alloc_expression(ScalarExpression::Position {
-            expr: pattern,
-            in_expr: text,
-        });
-
-        let result = arena
-            .expression(expr)
-            .eval::<crate::types::tuple::Tuple>(&arena, None)?
-            .into_owned();
-
-        assert_eq!(result, DataValue::Int32(7));
-
-        Ok(())
-    }
-
-    #[test]
-    fn position_case_insensitive() -> Result<(), DatabaseError> {
-        let table_arena = TableArenaCell::default();
-        let mut arena = PlanArena::new(&table_arena);
-
-        let pattern = arena.alloc_expression(ScalarExpression::Constant(DataValue::Utf8 {
-            value: "L".into(),
-            ty: Utf8Type::Variable(None),
-            unit: CharLengthUnits::Characters,
-        }));
-
-        let text = arena.alloc_expression(ScalarExpression::Constant(DataValue::Utf8 {
-            value: "héllo".into(),
-            ty: Utf8Type::Variable(None),
-            unit: CharLengthUnits::Characters,
-        }));
-
-        let expr = arena.alloc_expression(ScalarExpression::Position {
-            expr: pattern,
-            in_expr: text,
-        });
-
-        let result = arena
-            .expression(expr)
-            .eval::<crate::types::tuple::Tuple>(&arena, None)?
-            .into_owned();
-
-        assert_eq!(result, DataValue::Int32(3));
-
-        Ok(())
-    }
-
-    #[test]
-    fn position_null_returns_null() -> Result<(), DatabaseError> {
-        let table_arena = TableArenaCell::default();
-        let mut arena = PlanArena::new(&table_arena);
-
-        let pattern = arena.alloc_expression(ScalarExpression::Constant(DataValue::Null));
-
-        let text = arena.alloc_expression(ScalarExpression::Constant(DataValue::Utf8 {
-            value: "test".into(),
-            ty: Utf8Type::Variable(None),
-            unit: CharLengthUnits::Characters,
-        }));
-
-        let expr = arena.alloc_expression(ScalarExpression::Position {
-            expr: pattern,
-            in_expr: text,
-        });
-
-        let result = arena
-            .expression(expr)
-            .eval::<crate::types::tuple::Tuple>(&arena, None)?
-            .into_owned();
-
-        assert_eq!(result, DataValue::Null);
-
-        Ok(())
-    }
-
-    #[test]
-    fn substring_negative_out_of_range() -> Result<(), DatabaseError> {
-        let table_arena = TableArenaCell::default();
-        let mut arena = PlanArena::new(&table_arena);
-
-        let text = arena.alloc_expression(ScalarExpression::Constant(DataValue::Utf8 {
-            value: "héllo".into(),
-            ty: Utf8Type::Variable(None),
-            unit: CharLengthUnits::Characters,
-        }));
-
-        let from = arena.alloc_expression(ScalarExpression::Constant(DataValue::Int32(-10)));
-
-        let expr = arena.alloc_expression(ScalarExpression::SubString {
-            expr: text,
-            from_expr: Some(from),
-            for_expr: None,
-        });
-
-        let result = arena
-            .expression(expr)
-            .eval::<crate::types::tuple::Tuple>(&arena, None)?
-            .into_owned();
-
-        assert_eq!(
-            result,
-            DataValue::Utf8 {
-                value: "".into(),
-                ty: Utf8Type::Variable(None),
-                unit: CharLengthUnits::Characters,
-            }
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn substring_past_end() -> Result<(), DatabaseError> {
-        let table_arena = TableArenaCell::default();
-        let mut arena = PlanArena::new(&table_arena);
-
-        let text = arena.alloc_expression(ScalarExpression::Constant(DataValue::Utf8 {
-            value: "héllo".into(),
-            ty: Utf8Type::Variable(None),
-            unit: CharLengthUnits::Characters,
-        }));
-
-        let from = arena.alloc_expression(ScalarExpression::Constant(DataValue::Int32(7)));
-
-        let expr = arena.alloc_expression(ScalarExpression::SubString {
-            expr: text,
-            from_expr: Some(from),
-            for_expr: None,
-        });
-
-        let result = arena
-            .expression(expr)
-            .eval::<crate::types::tuple::Tuple>(&arena, None)?
-            .into_owned();
-
-        assert_eq!(
-            result,
-            DataValue::Utf8 {
-                value: "".into(),
-                ty: Utf8Type::Variable(None),
-                unit: CharLengthUnits::Characters,
-            }
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn substring_negative_length() -> Result<(), DatabaseError> {
-        let table_arena = TableArenaCell::default();
-        let mut arena = PlanArena::new(&table_arena);
-
-        let text = arena.alloc_expression(ScalarExpression::Constant(DataValue::Utf8 {
-            value: "héllo".into(),
-            ty: Utf8Type::Variable(None),
-            unit: CharLengthUnits::Characters,
-        }));
-
-        let from = arena.alloc_expression(ScalarExpression::Constant(DataValue::Int32(2)));
-        let length = arena.alloc_expression(ScalarExpression::Constant(DataValue::Int32(-1)));
-
-        let expr = arena.alloc_expression(ScalarExpression::SubString {
-            expr: text,
-            from_expr: Some(from),
-            for_expr: Some(length),
-        });
-
-        let result = arena
-            .expression(expr)
-            .eval::<crate::types::tuple::Tuple>(&arena, None)?
-            .into_owned();
-
-        assert_eq!(
-            result,
-            DataValue::Utf8 {
-                value: "".into(),
-                ty: Utf8Type::Variable(None),
-                unit: CharLengthUnits::Characters,
-            }
-        );
-
-        Ok(())
     }
 }
 // GRCOV_EXCL_STOP

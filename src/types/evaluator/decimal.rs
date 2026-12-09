@@ -20,10 +20,6 @@ use ordered_float::OrderedFloat;
 use rust_decimal::prelude::ToPrimitive;
 use std::hint;
 
-crate::define_cast_evaluator!(decimal_to_boolean_cast_eval, DataValue::Decimal(value) => {
-    Ok(DataValue::Boolean(!value.is_zero()))
-});
-
 macro_rules! decimal_binary {
     ($name:ident, $body:expr) => {
         pub fn $name(left: &DataValue, right: &DataValue) -> Result<DataValue, DatabaseError> {
@@ -47,16 +43,6 @@ decimal_binary!(
     |v1: &rust_decimal::Decimal, v2: &rust_decimal::Decimal| DataValue::Decimal(v1 - v2)
 );
 
-pub fn decimal_minus_unary_eval(value: &DataValue) -> DataValue {
-    match value {
-        // a zero keeps its sign: -(0.00) is 0.00, not -0.00
-        DataValue::Decimal(value) if value.is_zero() => DataValue::Decimal(*value),
-        DataValue::Decimal(value) => DataValue::Decimal(-*value),
-        DataValue::Null => DataValue::Null,
-        _ => unsafe { hint::unreachable_unchecked() },
-    }
-}
-
 crate::define_cast_evaluator!(decimal_to_float_cast_eval, DataValue::Decimal(value) => {
     Ok(DataValue::Float32(OrderedFloat(value.to_f32().ok_or_else(|| {
         crate::types::evaluator::cast::cast_fail(
@@ -73,9 +59,15 @@ crate::define_cast_evaluator!(decimal_to_double_cast_eval, DataValue::Decimal(va
         )
     })?)))
 });
-crate::define_cast_evaluator!(decimal_to_decimal_cast_eval, DataValue::Decimal(value) => {
-    Ok(DataValue::Decimal(value))
-});
+crate::define_cast_evaluator!(
+    decimal_to_decimal_cast_eval { scale: Option<u8> },
+    DataValue::Decimal(value) => |this| {
+        let mut decimal = value;
+        DataValue::decimal_round_f(&this.scale, &mut decimal);
+
+        Ok(DataValue::Decimal(decimal))
+    }
+);
 crate::define_cast_evaluator!(
     decimal_to_char_cast_eval {
         len: u32,
@@ -122,25 +114,10 @@ decimal_binary!(
     decimal_multiply_binary_eval,
     |v1: &rust_decimal::Decimal, v2: &rust_decimal::Decimal| DataValue::Decimal(v1 * v2)
 );
-pub fn decimal_divide_binary_eval(
-    left: &DataValue,
-    right: &DataValue,
-) -> Result<DataValue, DatabaseError> {
-    Ok(match (left, right) {
-        (DataValue::Decimal(_), DataValue::Decimal(v2)) if v2.is_zero() => {
-            // rust_decimal panics on a zero divisor
-            crate::diagnostics::division_by_zero()?;
-            DataValue::Null
-        }
-        (DataValue::Decimal(v1), DataValue::Decimal(v2)) => {
-            DataValue::Decimal(v1.checked_div(*v2).ok_or(DatabaseError::OverFlow)?)
-        }
-        (DataValue::Decimal(_), DataValue::Null)
-        | (DataValue::Null, DataValue::Decimal(_))
-        | (DataValue::Null, DataValue::Null) => DataValue::Null,
-        _ => unsafe { hint::unreachable_unchecked() },
-    })
-}
+decimal_binary!(
+    decimal_divide_binary_eval,
+    |v1: &rust_decimal::Decimal, v2: &rust_decimal::Decimal| DataValue::Decimal(v1 / v2)
+);
 decimal_binary!(
     decimal_gt_binary_eval,
     |v1: &rust_decimal::Decimal, v2: &rust_decimal::Decimal| DataValue::Boolean(v1 > v2)
@@ -165,23 +142,10 @@ decimal_binary!(
     decimal_not_eq_binary_eval,
     |v1: &rust_decimal::Decimal, v2: &rust_decimal::Decimal| DataValue::Boolean(v1 != v2)
 );
-pub fn decimal_mod_binary_eval(
-    left: &DataValue,
-    right: &DataValue,
-) -> Result<DataValue, DatabaseError> {
-    Ok(match (left, right) {
-        // rust_decimal panics on a zero divisor; NULL like integer remainder
-        (DataValue::Decimal(_), DataValue::Decimal(v2)) if v2.is_zero() => {
-            crate::diagnostics::modulo_by_zero();
-            DataValue::Null
-        }
-        (DataValue::Decimal(v1), DataValue::Decimal(v2)) => DataValue::Decimal(v1 % v2),
-        (DataValue::Decimal(_), DataValue::Null)
-        | (DataValue::Null, DataValue::Decimal(_))
-        | (DataValue::Null, DataValue::Null) => DataValue::Null,
-        _ => unsafe { hint::unreachable_unchecked() },
-    })
-}
+decimal_binary!(
+    decimal_mod_binary_eval,
+    |v1: &rust_decimal::Decimal, v2: &rust_decimal::Decimal| DataValue::Decimal(v1 % v2)
+);
 
 // GRCOV_EXCL_START
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -205,9 +169,22 @@ mod test {
             DataValue::Float64(OrderedFloat(12.5))
         );
         assert_eq!(
-            decimal_to_decimal_cast_eval(value.clone()).unwrap(),
+            decimal_to_decimal_cast_eval(None, value.clone()).unwrap(),
             DataValue::Decimal(Decimal::new(125, 1))
         );
+        // Half away from zero to the target scale.
+        for (value, scale, expected) in [
+            (Decimal::new(1235, 3), 2, Decimal::new(124, 2)),
+            (Decimal::new(-1235, 3), 2, Decimal::new(-124, 2)),
+            (Decimal::new(25, 1), 0, Decimal::new(3, 0)),
+            (Decimal::new(12, 1), 4, Decimal::new(12, 1)),
+        ] {
+            assert_eq!(
+                decimal_to_decimal_cast_eval(Some(scale), DataValue::Decimal(value)).unwrap(),
+                DataValue::Decimal(expected),
+                "{value} to scale {scale}"
+            );
+        }
         assert_eq!(
             decimal_to_char_cast_eval(4, CharLengthUnits::Characters, value.clone()).unwrap(),
             DataValue::Utf8 {
@@ -313,10 +290,6 @@ mod test {
         for (actual, expected) in cases {
             assert_eq!(actual, expected);
         }
-        assert_eq!(
-            decimal_mod_binary_eval(&left, &DataValue::Decimal(Decimal::ZERO)).unwrap(),
-            DataValue::Null
-        );
 
         assert_eq!(
             decimal_plus_binary_eval(&left, &DataValue::Null).unwrap(),

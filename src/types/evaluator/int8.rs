@@ -13,11 +13,12 @@
 // limitations under the License.
 
 use crate::types::evaluator::DataValue;
+use crate::types::LogicalType;
 use crate::{numeric_binary_evaluator_definition, numeric_unary_evaluator_definition};
 
 numeric_unary_evaluator_definition!(Int8, DataValue::Int8);
 numeric_binary_evaluator_definition!(Int8, DataValue::Int8);
-crate::define_integer_cast_evaluators!(Int8, Int8, i8);
+crate::define_integer_cast_evaluators!(Int8, Int8, i8, LogicalType::Tinyint);
 
 // GRCOV_EXCL_START
 #[cfg(all(test, not(target_arch = "wasm32")))]

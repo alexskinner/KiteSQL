@@ -37,10 +37,10 @@ insert into t(id, v2) select id + 10, cast(v1 as varchar) from t where id < 2
 statement ok
 insert into t select id + 20, v1, v2, v3 from t where id in (0, 1)
 
-statement error column: `v1` specified more than once
+statement error column: `v1` already exists
 insert into t(id, v1, v1) values (98, 1, 2)
 
-statement error column: `v1` specified more than once
+statement error column: `v1` already exists
 insert into t(id, v1, V1) select 99, 1, 2
 
 # Unsupported clauses must fail without adding or modifying rows.
@@ -52,6 +52,9 @@ insert into t(id) select 91 as id on conflict do nothing
 
 statement error INSERT ON CONFLICT is not supported
 insert into t(id, v1) values (1, 100) on conflict (id) do update set v1 = 100
+
+statement error INSERT ON DUPLICATE KEY UPDATE is not supported
+insert into t(id, v1) values (92, 100) on duplicate key update v1 = 100
 
 query IIII rowsort
 select * from t
@@ -210,24 +213,3 @@ select id from t_insert_self order by id
 
 statement ok
 drop table t_insert_self
-
-# A column may appear only once in the INSERT column list.
-statement ok
-create table t_insert_dup_target(id int primary key, a int, b int)
-
-statement error
-insert into t_insert_dup_target (id, a, a) values (1, 1, 2)
-
-statement error
-insert into t_insert_dup_target (id, a, b, b) values (1, 1, 2, 3)
-
-statement error
-insert into t_insert_dup_target (id, a, a) select 1, 2, 3
-
-query I
-select count(*) from t_insert_dup_target
-----
-0
-
-statement ok
-drop table t_insert_dup_target

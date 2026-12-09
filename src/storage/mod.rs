@@ -24,7 +24,7 @@ pub(crate) mod table_codec;
 
 use crate::catalog::view::View;
 use crate::catalog::{ColumnCatalog, ColumnRef, TableCatalog, TableId, TableMeta, TableName};
-use crate::db::{ScalaFunctions, TableFunctions};
+use crate::db::{AggFunctions, ScalaFunctions, TableFunctions};
 use crate::errors::DatabaseError;
 use crate::expression::range_detacher::{Range, RangeValue};
 use crate::expression::TypeCast;
@@ -35,14 +35,12 @@ use crate::optimizer::core::cm_sketch::{
 };
 use crate::optimizer::core::histogram::HistogramMeta;
 use crate::optimizer::core::statistics_meta::IndexStatistics;
-use crate::planner::operator::alter_table::change_column::{
-    DefaultChange, DisplayTypeChange, NotNullChange,
-};
+use crate::planner::operator::alter_table::change_column::{DefaultChange, NotNullChange};
+use crate::planner::operator::create_table::UniqueKey;
 use crate::planner::{MetaArena, TableArenaCell};
-use crate::storage::table_codec::{
-    index_has_null, Bytes, IdentitySlot, IndexStatisticsCodecType, TableCodec, BOUND_MAX_TAG,
-};
-use crate::types::index::{Index, IndexId, IndexMeta, IndexMetaRef, IndexType};
+use crate::serdes::ReferenceDecodeContext;
+use crate::storage::table_codec::{Bytes, IndexStatisticsCodecType, TableCodec, BOUND_MAX_TAG};
+use crate::types::index::{Index, IndexId, IndexMeta, IndexMetaRef, IndexType, IndexValType};
 use crate::types::mapped::MappedScope;
 use crate::types::serialize::{BytesPool, TupleValueSerializableImpl};
 use crate::types::tuple::{Tuple, TupleId, TupleImpl, TupleLike};
@@ -56,7 +54,6 @@ use std::io::Cursor;
 use std::mem;
 use std::ops::SubAssign;
 use std::path::Path;
-use std::sync::Arc;
 
 pub type KeyValueRef<'a> = (&'a [u8], &'a [u8]);
 
@@ -76,7 +73,7 @@ impl StatisticsMetaCache {
 pub(crate) type TableCache = HashMap<TableId, TableCatalog>;
 pub(crate) type ViewCache = HashMap<TableId, View>;
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default)]
 pub struct NameMapping {
     names: HashMap<TableName, TableMeta>,
 }
@@ -134,29 +131,6 @@ impl Display for TransactionIsolationLevel {
     }
 }
 
-pub(crate) fn index_value_type(
-    table: &TableCatalog,
-    arena: &(impl MetaArena + ?Sized),
-    column_ids: &[ColumnId],
-) -> Result<LogicalType, DatabaseError> {
-    let mut value_types = Vec::with_capacity(column_ids.len());
-    for column_id in column_ids {
-        let value_type = table
-            .get_column_by_id(column_id)
-            .map(|(_, column)| arena.column(column))
-            .ok_or_else(|| DatabaseError::column_not_found(column_id.to_string()))?
-            .datatype()
-            .clone();
-        value_types.push(value_type);
-    }
-
-    Ok(if value_types.len() == 1 {
-        value_types.pop().unwrap()
-    } else {
-        LogicalType::Tuple(value_types)
-    })
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EmptyStorageMetrics;
 
@@ -182,29 +156,6 @@ pub trait Storage: Clone + MaybeSend + MaybeSync {
         isolation: TransactionIsolationLevel,
         read_only: bool,
     ) -> Result<Self::TransactionType<'_>, DatabaseError>;
-
-    /// Creates a transaction with function context for decoding column defaults.
-    ///
-    /// # Important
-    ///
-    /// The default implementation **silently ignores** the function context arguments
-    /// and returns a transaction without function support. This will cause DDL operations
-    /// (CREATE INDEX, ALTER TABLE, etc.) on tables with function DEFAULT expressions to
-    /// fail with "scalar function decode context missing" errors.
-    ///
-    /// **All Storage implementations must override this method** to store the function
-    /// context and return it from the transaction's `scala_functions()` and
-    /// `table_functions()` methods. The default is provided only for temporary
-    /// backward compatibility during migration.
-    fn transaction_with_functions(
-        &self,
-        isolation: TransactionIsolationLevel,
-        read_only: bool,
-        _scala_functions: Option<Arc<ScalaFunctions>>,
-        _table_functions: Option<Arc<TableFunctions>>,
-    ) -> Result<Self::TransactionType<'_>, DatabaseError> {
-        self.transaction_with_isolation(isolation, read_only)
-    }
 
     fn default_transaction_isolation(&self) -> TransactionIsolationLevel {
         TransactionIsolationLevel::RepeatableRead
@@ -262,20 +213,6 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
     /// The scope of a transaction whose reads stay valid, unchanged and at the same address
     /// until it ends. Strings decoded from its reads then point into them instead of copying.
     fn mapped_scope(&self) -> Option<&MappedScope> {
-        None
-    }
-
-    /// Returns the scalar function registry for decoding function expressions in column defaults.
-    /// The default implementation returns None. Storage implementations may override this to
-    /// provide function context when available.
-    fn scala_functions(&self) -> Option<&ScalaFunctions> {
-        None
-    }
-
-    /// Returns the table function registry for decoding function expressions in column defaults.
-    /// The default implementation returns None. Storage implementations may override this to
-    /// provide function context when available.
-    fn table_functions(&self) -> Option<&TableFunctions> {
         None
     }
 
@@ -338,6 +275,7 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn add_index_meta(
         &mut self,
         table_codec: &mut TableCodec,
@@ -345,25 +283,16 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
         table_name: &str,
         index_name: String,
         column_ids: Vec<ColumnId>,
+        value_ty: Vec<IndexValType>,
         ty: IndexType,
-    ) -> Result<(TableCatalog, IndexId), DatabaseError> {
+        context: &mut ReferenceDecodeContext<'_, Self>,
+    ) -> Result<(TableCatalog, IndexMetaRef), DatabaseError> {
         let mut table = self
-            .load_table(table_codec, plan_arena, table_name)
+            .load_table(table_codec, plan_arena, table_name, context)
             .await?
             .ok_or(DatabaseError::TableNotFound)?;
-        if let Some(meta) = table.text_collation() {
-            if meta.folds_keys()
-                && matches!(ty, IndexType::Unique)
-                && column_ids.iter().any(|id| meta.binary_columns.contains(id))
-            {
-                return Err(DatabaseError::UnsupportedStmt(format!(
-                    "a unique index over a byte-wise text column of `{table_name}`, whose keys \
-                     hold its collation's keys: declare it when the table is created"
-                )));
-            }
-        }
-        let index_meta = table.add_index_meta(index_name, column_ids, ty, plan_arena)?;
-        let index_meta = plan_arena.index(index_meta);
+        let index_ref = table.add_index_meta(index_name, column_ids, value_ty, ty, plan_arena)?;
+        let index_meta = plan_arena.index(index_ref);
         let index_id = index_meta.id;
         table_codec.with_index_meta(
             table.id(),
@@ -373,7 +302,7 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
             |key, value| self.set(key, value),
         )?;
 
-        Ok((table, index_id))
+        Ok((table, index_ref))
     }
 
     async fn add_index<V: TupleLike + ?Sized + MaybeSync>(
@@ -388,7 +317,7 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
         }
         table_codec
             .with_index(table_id, &index, Some(tuple_id), async |key, value| {
-                if matches!(index.ty, IndexType::Unique) {
+                if matches!(index.ty, IndexType::Unique) && !index.is_unique_with_null() {
                     if let Some(bytes) = self.get_borrowed(key).await? {
                         return if TableCodec::strip_stamp(bytes.as_ref())?
                             != TableCodec::strip_stamp(value)?
@@ -513,12 +442,12 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
         old_column_name: &str,
         new_column_name: &str,
         new_data_type: &LogicalType,
-        display_type_change: &DisplayTypeChange,
         default_change: &DefaultChange,
         not_null_change: &NotNullChange,
+        context: &mut ReferenceDecodeContext<'_, Self>,
     ) -> Result<TableCatalog, DatabaseError> {
         let table = self
-            .load_table(table_codec, plan_arena, table_name)
+            .load_table(table_codec, plan_arena, table_name, context)
             .await?
             .ok_or(DatabaseError::TableNotFound)?;
         let mut column_catalogs = Vec::with_capacity(table.columns_len());
@@ -529,12 +458,10 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
             return Err(DatabaseError::DuplicateColumn(new_column_name.to_string()));
         }
 
-        let mut changed_column_id = None;
         for column_ref in table.columns() {
             let mut new_column = plan_arena.column(*column_ref).clone();
             if new_column.name() == old_column_name {
                 found = true;
-                changed_column_id = new_column.id();
                 new_column.set_name(new_column_name.to_string());
                 new_column.desc_mut().column_datatype = new_data_type.clone();
                 match default_change {
@@ -584,86 +511,22 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
                     column_ids: index_meta.column_ids.clone(),
                     table_id: index_meta.table_id,
                     pk_ty: temp_table.primary_keys_type().clone(),
-                    value_ty: index_value_type(&temp_table, plan_arena, &index_meta.column_ids)?,
+                    // Indexed column types cannot change during this metadata rewrite.
+                    value_ty: index_meta.value_ty.clone(),
                     name: index_meta.name.clone(),
                     ty: index_meta.ty,
                 })
             })
             .collect::<Result<Vec<_>, DatabaseError>>()?;
-        let mut updated_table = TableCatalog::reload(
+        let updated_table = TableCatalog::reload(
             table.id(),
             table.name().clone(),
             column_catalogs.into_iter(),
             index_metas.into_iter(),
             plan_arena,
         )?;
-
-        // Load existing display types and merge changes
-        let mut display_meta = {
-            let display_bytes = table_codec
-                .with_display_types(
-                    updated_table.id(),
-                    None::<&crate::catalog::DisplayTypesMeta>,
-                    plan_arena,
-                    async |key, _| self.get_borrowed(key).await,
-                )
-                .await?;
-
-            if let Some(bytes) = display_bytes {
-                let meta = TableCodec::decode_display_types::<Self>(bytes.as_ref(), plan_arena)?;
-                drop(bytes); // Explicitly drop to end the borrow
-                meta
-            } else {
-                crate::catalog::DisplayTypesMeta::new()
-            }
-        };
-
-        // Update display type for changed column
-        if let Some(column_id) = changed_column_id {
-            match display_type_change {
-                DisplayTypeChange::Keep => {
-                    // Keep existing display type - do nothing
-                }
-                DisplayTypeChange::Set(display) => {
-                    // Set new display type
-                    display_meta.set(column_id, display.clone());
-                }
-                DisplayTypeChange::Clear => {
-                    // Clear display type (e.g., type changed to one without display mapping)
-                    display_meta.remove(&column_id);
-                }
-            }
-        }
-
-        // Load display types into updated_table for cache
-        updated_table.load_display_types(display_meta.clone());
-        updated_table.set_identity_column(table.identity_column());
-
         self.rewrite_table_metadata(table_codec, plan_arena, &updated_table)
             .await?;
-
-        // Write updated display types back
-        if !display_meta.is_empty() {
-            table_codec
-                .with_display_types(
-                    updated_table.id(),
-                    Some(&display_meta),
-                    plan_arena,
-                    async |key, value| self.set(key, value),
-                )
-                .await?;
-        } else {
-            // If empty, delete the key
-            table_codec
-                .with_display_types(
-                    updated_table.id(),
-                    None::<&crate::catalog::DisplayTypesMeta>,
-                    plan_arena,
-                    async |key, _| self.remove(key),
-                )
-                .await?;
-        }
-
         table_codec
             .with_statistics_bound(updated_table.id(), async |min, max, pool| {
                 self.remove_range(Bound::Included(min), Bound::Included(max), pool)
@@ -681,10 +544,10 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
         table_name: &str,
         column: &ColumnCatalog,
         if_not_exists: bool,
-        display_type: Option<std::sync::Arc<str>>,
+        context: &mut ReferenceDecodeContext<'_, Self>,
     ) -> Result<(TableCatalog, ColumnId), DatabaseError> {
         let mut table = self
-            .load_table(table_codec, plan_arena, table_name)
+            .load_table(table_codec, plan_arena, table_name, context)
             .await?
             .ok_or(DatabaseError::TableNotFound)?;
         if !column.nullable() && column.default_value(plan_arena)?.is_none() {
@@ -706,6 +569,7 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
             let meta_ref = table.add_index_meta(
                 format!("uk_{}", column.name()),
                 vec![col_id],
+                vec![column.datatype().clone().into()],
                 IndexType::Unique,
                 plan_arena,
             )?;
@@ -724,44 +588,6 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
             self.set(key, value)
         })?;
 
-        // Handle display type for added column
-        if let Some(display) = display_type {
-            // Load existing display types
-            let mut display_meta = {
-                let display_bytes = table_codec
-                    .with_display_types(
-                        table.id(),
-                        None::<&crate::catalog::DisplayTypesMeta>,
-                        plan_arena,
-                        async |key, _| self.get_borrowed(key).await,
-                    )
-                    .await?;
-
-                if let Some(bytes) = display_bytes {
-                    let meta =
-                        TableCodec::decode_display_types::<Self>(bytes.as_ref(), plan_arena)?;
-                    drop(bytes);
-                    meta
-                } else {
-                    crate::catalog::DisplayTypesMeta::new()
-                }
-            };
-
-            // Add new column's display type
-            display_meta.set(col_id, display.clone());
-            table.set_display_type(col_id, display);
-
-            // Write back
-            table_codec
-                .with_display_types(
-                    table.id(),
-                    Some(&display_meta),
-                    plan_arena,
-                    async |key, value| self.set(key, value),
-                )
-                .await?;
-        }
-
         Ok((table, col_id))
     }
 
@@ -771,9 +597,10 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
         plan_arena: &mut (dyn MetaArena + '_),
         table_name: &str,
         column_name: &str,
+        context: &mut ReferenceDecodeContext<'_, Self>,
     ) -> Result<TableCatalog, DatabaseError> {
         let table_catalog = self
-            .load_table(table_codec, plan_arena, table_name)
+            .load_table(table_codec, plan_arena, table_name, context)
             .await?
             .ok_or(DatabaseError::TableNotFound)?;
         let column_id = {
@@ -786,9 +613,6 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
         };
 
         let table_id = table_catalog.id();
-        if table_catalog.identity_column() == Some(column_id) {
-            self.remove_identity(table_codec, table_id).await?;
-        }
         self.remove_column_statistics(table_codec, table_id, column_id, plan_arena)
             .await?;
         for index_meta in table_catalog.indexes.iter() {
@@ -810,53 +634,7 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
             self.remove_index_statistics(table_codec, table_id, index_meta.id)
                 .await?;
         }
-
-        // Remove display type for dropped column
-        let display_meta_opt = {
-            let display_bytes = table_codec
-                .with_display_types(
-                    table_id,
-                    None::<&crate::catalog::DisplayTypesMeta>,
-                    plan_arena,
-                    async |key, _| self.get_borrowed(key).await,
-                )
-                .await?;
-
-            if let Some(bytes) = display_bytes {
-                let mut display_meta =
-                    TableCodec::decode_display_types::<Self>(bytes.as_ref(), plan_arena)?;
-                drop(bytes);
-                display_meta.remove(&column_id);
-                Some(display_meta)
-            } else {
-                None
-            }
-        };
-
-        if let Some(display_meta) = display_meta_opt {
-            if !display_meta.is_empty() {
-                table_codec
-                    .with_display_types(
-                        table_id,
-                        Some(&display_meta),
-                        plan_arena,
-                        async |key, value| self.set(key, value),
-                    )
-                    .await?;
-            } else {
-                // Remove key if empty
-                table_codec
-                    .with_display_types(
-                        table_id,
-                        None::<&crate::catalog::DisplayTypesMeta>,
-                        plan_arena,
-                        async |key, _| self.remove(key),
-                    )
-                    .await?;
-            }
-        }
-
-        self.load_table(table_codec, plan_arena, table_name)
+        self.load_table(table_codec, plan_arena, table_name, context)
             .await?
             .ok_or(DatabaseError::TableNotFound)
     }
@@ -882,17 +660,14 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
         Ok(view_id)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn create_table(
         &mut self,
         table_codec: &mut TableCodec,
         plan_arena: &mut (dyn MetaArena + '_),
         table_name: TableName,
         columns: Vec<ColumnCatalog>,
+        composite_unique_keys: &[UniqueKey],
         if_not_exists: bool,
-        unique_constraints: Vec<Vec<String>>,
-        index_constraints: Vec<crate::planner::operator::create_table::IndexConstraint>,
-        display_types: std::collections::BTreeMap<String, std::sync::Arc<str>>,
     ) -> Result<Option<TableCatalog>, DatabaseError> {
         match self
             .root_table(table_codec, &table_name, plan_arena)
@@ -911,85 +686,12 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
         for (_, column) in table_catalog.primary_keys() {
             TableCodec::check_primary_key_type(plan_arena.column(*column).datatype())?;
         }
-        self.create_index_meta_from_column(table_codec, plan_arena, &mut table_catalog)?;
-
-        for column_names in unique_constraints {
-            let mut column_ids = Vec::with_capacity(column_names.len());
-            for column_name in &column_names {
-                if let Some(column) = table_catalog.get_column_by_name(column_name) {
-                    let column_id = plan_arena.column(column).id().ok_or_else(|| {
-                        DatabaseError::invalid_column(format!("column {} has no id", column_name))
-                    })?;
-                    column_ids.push(column_id);
-                } else {
-                    return Err(DatabaseError::invalid_column(format!(
-                        "column {} not found in table",
-                        column_name
-                    )));
-                }
-            }
-
-            let index_name = format!("uk_{}", column_names.join("_"));
-
-            let meta_ref = table_catalog.add_index_meta(
-                index_name,
-                column_ids,
-                IndexType::Unique,
-                plan_arena,
-            )?;
-            let meta = plan_arena.index(meta_ref);
-            table_codec.with_index_meta(
-                table_id,
-                meta.id,
-                Some(meta),
-                plan_arena,
-                |key, value| self.set(key, value),
-            )?;
-        }
-
-        for index_def in index_constraints {
-            let mut column_ids = Vec::with_capacity(index_def.columns.len());
-            for column_name in &index_def.columns {
-                if let Some(column) = table_catalog.get_column_by_name(column_name) {
-                    let column_id = plan_arena.column(column).id().ok_or_else(|| {
-                        DatabaseError::invalid_column(format!("column {} has no id", column_name))
-                    })?;
-                    column_ids.push(column_id);
-                } else {
-                    return Err(DatabaseError::invalid_column(format!(
-                        "column {} not found in table",
-                        column_name
-                    )));
-                }
-            }
-
-            let index_name = index_def.name.unwrap_or_else(|| {
-                if index_def.columns.is_empty() {
-                    "idx".to_string()
-                } else {
-                    index_def.columns[0].clone()
-                }
-            });
-
-            let index_type = if index_def.is_unique {
-                IndexType::Unique
-            } else if column_ids.len() == 1 {
-                IndexType::Normal
-            } else {
-                IndexType::Composite
-            };
-
-            let meta_ref =
-                table_catalog.add_index_meta(index_name, column_ids, index_type, plan_arena)?;
-            let meta = plan_arena.index(meta_ref);
-            table_codec.with_index_meta(
-                table_id,
-                meta.id,
-                Some(meta),
-                plan_arena,
-                |key, value| self.set(key, value),
-            )?;
-        }
+        self.create_table_indexes(
+            table_codec,
+            plan_arena,
+            &mut table_catalog,
+            composite_unique_keys,
+        )?;
 
         for column in table_catalog
             .columns()
@@ -1000,88 +702,7 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
             })?;
         }
 
-        // Populate display types from column names to column IDs
-        for (column_name, display_type) in display_types {
-            if let Some(column_ref) = table_catalog.get_column_by_name(&column_name) {
-                if let Some(column_id) = plan_arena.column(column_ref).id() {
-                    table_catalog.set_display_type(column_id, display_type);
-                }
-            }
-        }
-
-        // Write display types metadata if any
-        let display_meta = table_catalog.collect_display_types();
-        if !display_meta.is_empty() {
-            table_codec
-                .with_display_types(
-                    table_id,
-                    Some(&display_meta),
-                    plan_arena,
-                    async |key, value| self.set(key, value),
-                )
-                .await?;
-        }
-
-        // A table created under a text collation stores its keys; record which one.
-        if let Some(collation) = crate::types::collation::active() {
-            let meta = crate::catalog::TextCollationMeta {
-                name: collation.name().into(),
-                raw_keys: false,
-                binary_columns: Default::default(),
-            };
-            self.write_text_collation(table_codec, table_catalog.id(), &meta)
-                .await?;
-            table_catalog.set_text_collation(Some(meta));
-        }
-
         Ok(Some(table_catalog))
-    }
-
-    /// Records `column_names` of a table created under a text collation as byte-wise text
-    /// columns (declared with a binary collation).
-    async fn set_binary_text_columns(
-        &mut self,
-        table_codec: &mut TableCodec,
-        plan_arena: &(dyn MetaArena + '_),
-        table: &mut TableCatalog,
-        column_names: &[String],
-    ) -> Result<(), DatabaseError> {
-        let Some(mut meta) = table.text_collation().cloned() else {
-            return Ok(());
-        };
-        for name in column_names {
-            if let Some(column_id) = table
-                .get_column_by_name(name)
-                .and_then(|column| plan_arena.column(column).id())
-            {
-                meta.binary_columns.insert(column_id);
-            }
-        }
-        // A unique key over a byte-wise column must stay unique by bytes.
-        meta.raw_keys = table.indexes().any(|index| {
-            let index = plan_arena.index(*index);
-            matches!(index.ty, IndexType::PrimaryKey { .. } | IndexType::Unique)
-                && index
-                    .column_ids
-                    .iter()
-                    .any(|id| meta.binary_columns.contains(id))
-        });
-        self.write_text_collation(table_codec, table.id(), &meta)
-            .await?;
-        table.set_text_collation(Some(meta));
-        Ok(())
-    }
-
-    async fn write_text_collation(
-        &mut self,
-        table_codec: &mut TableCodec,
-        table_id: TableId,
-        meta: &crate::catalog::TextCollationMeta,
-    ) -> Result<(), DatabaseError> {
-        let bytes = meta.encode();
-        table_codec
-            .with_text_collation(table_id, async |key| self.set(key, &bytes))
-            .await
     }
 
     /// The table or view registered under `table_name`.
@@ -1168,9 +789,10 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
         table_name: &str,
         index_name: &str,
         if_exists: bool,
+        context: &mut ReferenceDecodeContext<'_, Self>,
     ) -> Result<Option<(TableCatalog, IndexId)>, DatabaseError> {
         let table = self
-            .load_table(table_codec, plan_arena, table_name)
+            .load_table(table_codec, plan_arena, table_name, context)
             .await?
             .ok_or(DatabaseError::TableNotFound)?;
         let Some(index_meta_ref) = table
@@ -1206,7 +828,7 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
         self.remove_index_statistics(table_codec, table.id(), index_id)
             .await?;
 
-        self.load_table(table_codec, plan_arena, table_name)
+        self.load_table(table_codec, plan_arena, table_name, context)
             .await?
             .map(|table| (table, index_id))
             .map(Some)
@@ -1247,21 +869,6 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
             })
             .await?;
 
-        self.remove_identity(table_codec, meta.id).await?;
-
-        // Delete display types metadata if it exists
-        table_codec
-            .with_display_types(
-                meta.id,
-                None::<&crate::catalog::DisplayTypesMeta>,
-                plan_arena,
-                async |key, _| self.remove(key),
-            )
-            .await?;
-        table_codec
-            .with_text_collation(meta.id, async |key| self.remove(key))
-            .await?;
-
         table_codec
             .with_root_table(table_name.as_ref(), None, plan_arena, async |key, _| {
                 self.remove(key)
@@ -1295,105 +902,7 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
                 self.remove_range(Bound::Included(min), Bound::Included(max), pool)
                     .await
             })
-            .await?;
-
-        // Emptying a table restarts its identity counter.
-        table_codec
-            .with_identity(table_id, IdentitySlot::Counter, async |key| {
-                self.remove(key)
-            })
             .await
-    }
-
-    /// Makes `column_name` the identity column of `table`: values omitted or given as NULL on
-    /// INSERT are generated from a per-table counter, which starts at `start` (default 1) and
-    /// moves past every explicit value stored in the column. Only integer columns qualify.
-    async fn set_identity(
-        &mut self,
-        table_codec: &mut TableCodec,
-        plan_arena: &mut (dyn MetaArena + '_),
-        table: &mut TableCatalog,
-        column_name: &str,
-        start: Option<i128>,
-    ) -> Result<(), DatabaseError> {
-        let column_ref = table
-            .get_column_by_name(column_name)
-            .ok_or_else(|| DatabaseError::column_not_found(column_name.to_string()))?;
-        let column = plan_arena.column(column_ref);
-        if !column.datatype().is_integer() {
-            return Err(DatabaseError::invalid_column(format!(
-                "identity column `{column_name}` must have an integer type"
-            )));
-        }
-        let column_id = column.id().ok_or_else(|| {
-            DatabaseError::invalid_column(format!("column {column_name} has no id"))
-        })?;
-        let table_id = table.id();
-        table_codec
-            .with_identity(table_id, IdentitySlot::Column, async |key| {
-                self.set(key, &TableCodec::encode_identity_value(column_id as i128))
-            })
-            .await?;
-        match start {
-            Some(start) => {
-                table_codec
-                    .with_identity(table_id, IdentitySlot::Counter, async |key| {
-                        self.set(key, &TableCodec::encode_identity_value(start))
-                    })
-                    .await?
-            }
-            None => {
-                table_codec
-                    .with_identity(table_id, IdentitySlot::Counter, async |key| {
-                        self.remove(key)
-                    })
-                    .await?
-            }
-        }
-        table.set_identity_column(Some(column_id));
-        Ok(())
-    }
-
-    /// The next value the identity counter of `table_id` hands out (1 if it has none yet).
-    async fn identity_next(
-        &self,
-        table_codec: &mut TableCodec,
-        table_id: TableId,
-    ) -> Result<i128, DatabaseError> {
-        table_codec
-            .with_identity(table_id, IdentitySlot::Counter, async |key| {
-                match self.get_borrowed(key).await? {
-                    Some(bytes) => TableCodec::decode_identity_value(bytes.as_ref()),
-                    None => Ok(1),
-                }
-            })
-            .await
-    }
-
-    async fn set_identity_next(
-        &mut self,
-        table_codec: &mut TableCodec,
-        table_id: TableId,
-        next: i128,
-    ) -> Result<(), DatabaseError> {
-        table_codec
-            .with_identity(table_id, IdentitySlot::Counter, async |key| {
-                self.set(key, &TableCodec::encode_identity_value(next))
-            })
-            .await
-    }
-
-    async fn remove_identity(
-        &mut self,
-        table_codec: &mut TableCodec,
-        table_id: TableId,
-    ) -> Result<(), DatabaseError> {
-        for slot in [IdentitySlot::Column, IdentitySlot::Counter] {
-            table_codec
-                .with_identity(table_id, slot, async |key| self.remove(key))
-                .await?;
-        }
-        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1402,10 +911,17 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
         names: &NameMapping,
         table_cache: &'a TableCache,
         view_cache: &'a ViewCache,
-        function_registry: &'a crate::function::registry::FunctionRegistry,
+        scala_functions: &'a ScalaFunctions,
+        table_functions: &'a TableFunctions,
+        aggregate_functions: &'a AggFunctions,
         view_name: &str,
     ) -> Result<Option<&'a View>, DatabaseError> {
-        let _ = (table_cache, function_registry);
+        let _ = (
+            table_cache,
+            scala_functions,
+            table_functions,
+            aggregate_functions,
+        );
         Ok(names.view(view_cache, view_name))
     }
 
@@ -1413,7 +929,9 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
         &self,
         table_codec: &mut TableCodec,
         table_arena: &TableArenaCell,
-        function_registry: &crate::function::registry::FunctionRegistry,
+        scala_functions: &ScalaFunctions,
+        table_functions: &TableFunctions,
+        aggregate_functions: &AggFunctions,
         view_name: TableName,
     ) -> Result<Option<(TableId, View)>, DatabaseError> {
         let Some(meta) = self
@@ -1430,7 +948,9 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
                 };
                 TableCodec::decode_view::<Self>(
                     bytes.as_ref(),
-                    function_registry,
+                    scala_functions,
+                    table_functions,
+                    aggregate_functions,
                     table_arena.borrow_mut(),
                 )
                 .map(|view| Some((meta.id, view)))
@@ -1467,6 +987,7 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
         table_codec: &mut TableCodec,
         arena: &mut (impl MetaArena + ?Sized),
         table_name: &str,
+        context: &mut ReferenceDecodeContext<'_, Self>,
     ) -> Result<Option<TableCatalog>, DatabaseError> {
         let Some(meta) = self
             .root_table(table_codec, table_name, arena)
@@ -1475,16 +996,7 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
         else {
             return Ok(None);
         };
-        let scala_functions = self.scala_functions();
-        let table_functions = self.table_functions();
-        let table = self
-            .table_collect_impl(
-                table_codec,
-                meta.id,
-                arena,
-                scala_functions,
-                table_functions,
-            )
+        self.table_collect(table_codec, meta.id, arena, context)
             .await?
             .map(|(columns, indexes)| {
                 TableCatalog::reload(
@@ -1495,47 +1007,7 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
                     arena,
                 )
             })
-            .transpose()?;
-
-        // Load display types if they exist
-        if let Some(mut table) = table {
-            let display_bytes = table_codec
-                .with_display_types(
-                    table.id(),
-                    None::<&crate::catalog::DisplayTypesMeta>,
-                    arena,
-                    async |key, _| self.get_borrowed(key).await,
-                )
-                .await?;
-            if let Some(bytes) = display_bytes {
-                let display_meta = TableCodec::decode_display_types::<Self>(bytes.as_ref(), arena)?;
-                table.load_display_types(display_meta);
-            }
-            let identity = table_codec
-                .with_identity(table.id(), IdentitySlot::Column, async |key| {
-                    match self.get_borrowed(key).await? {
-                        Some(bytes) => TableCodec::decode_identity_value(bytes.as_ref())
-                            .map(|id| Some(id as ColumnId)),
-                        None => Ok(None),
-                    }
-                })
-                .await?;
-            let text_collation = table_codec
-                .with_text_collation(table.id(), async |key| {
-                    match self.get_borrowed(key).await? {
-                        Some(bytes) => {
-                            crate::catalog::TextCollationMeta::decode(bytes.as_ref()).map(Some)
-                        }
-                        None => Ok(None),
-                    }
-                })
-                .await?;
-            table.set_identity_column(identity);
-            table.set_text_collation(text_collation);
-            Ok(Some(table))
-        } else {
-            Ok(None)
-        }
+            .transpose()
     }
 
     async fn tables<'a>(
@@ -1747,27 +1219,7 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
         table_codec: &mut TableCodec,
         table_id: TableId,
         arena: &mut (impl MetaArena + ?Sized),
-    ) -> Result<Option<(Vec<ColumnCatalog>, Vec<IndexMeta>)>, DatabaseError> {
-        let scala_functions = self.scala_functions();
-        let table_functions = self.table_functions();
-        self.table_collect_impl(
-            table_codec,
-            table_id,
-            arena,
-            scala_functions,
-            table_functions,
-        )
-        .await
-    }
-
-    #[allow(clippy::type_complexity)]
-    async fn table_collect_impl(
-        &self,
-        table_codec: &mut TableCodec,
-        table_id: TableId,
-        arena: &mut (impl MetaArena + ?Sized),
-        scala_functions: Option<&ScalaFunctions>,
-        table_functions: Option<&TableFunctions>,
+        context: &mut ReferenceDecodeContext<'_, Self>,
     ) -> Result<Option<(Vec<ColumnCatalog>, Vec<IndexMeta>)>, DatabaseError> {
         table_codec
             .with_table_bound(table_id, async |table_min, table_max, pool| {
@@ -1782,19 +1234,9 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
                 while let Some((key, value)) = column_iter.try_next().await.ok().flatten() {
                     if key.starts_with(table_min) {
                         let mut cursor = Cursor::new(value);
-                        columns.push(TableCodec::decode_column::<Self, _>(
-                            &mut cursor,
-                            scala_functions,
-                            table_functions,
-                            arena,
-                        )?);
+                        columns.push(TableCodec::decode_column(&mut cursor, arena, context)?);
                     } else {
-                        index_metas.push(TableCodec::decode_index_meta::<Self>(
-                            value,
-                            scala_functions,
-                            table_functions,
-                            arena,
-                        )?);
+                        index_metas.push(TableCodec::decode_index_meta::<Self>(value, arena)?);
                     }
                 }
                 column_iter.recycle(pool);
@@ -1804,14 +1246,14 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
             .await
     }
 
-    fn create_index_meta_from_column(
+    fn create_table_indexes(
         &mut self,
         table_codec: &mut TableCodec,
         arena: &mut (impl MetaArena + ?Sized),
         table: &mut TableCatalog,
+        composite_unique_keys: &[UniqueKey],
     ) -> Result<(), DatabaseError> {
         let table_id = table.id();
-        let mut primary_keys = Vec::new();
 
         let mut i = 0;
         while i < table.columns_len() {
@@ -1819,20 +1261,12 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
             i += 1;
             let col = arena.column(column);
             let col_id = col.id().ok_or(DatabaseError::PrimaryKeyNotFound)?;
-            let index_ty = if let Some(primary_key_index) = col.desc().primary() {
-                primary_keys.push((primary_key_index, col_id));
+            if col.desc().is_primary() || !col.desc().is_unique() {
                 continue;
-            } else if col.desc().is_unique() {
-                IndexType::Unique
-            } else {
-                continue;
-            };
+            }
             let index_name = format!("uk_{}_index", col.name());
-            let meta_ref = table.add_index_meta(index_name, vec![col_id], index_ty, arena)?;
-            let meta = arena.index(meta_ref);
-            table_codec.with_index_meta(table_id, meta.id, Some(meta), arena, |key, value| {
-                self.set(key, value)
-            })?;
+            let value_ty = vec![col.datatype().clone().into()];
+            table.add_index_meta(index_name, vec![col_id], value_ty, IndexType::Unique, arena)?;
         }
         let primary_keys = table
             .primary_keys()
@@ -1842,12 +1276,43 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
         let pk_index_ty = IndexType::PrimaryKey {
             is_multiple: primary_keys.len() != 1,
         };
-        let meta_ref =
-            table.add_index_meta("pk_index".to_string(), primary_keys, pk_index_ty, arena)?;
-        let meta = arena.index(meta_ref);
-        table_codec.with_index_meta(table_id, meta.id, Some(meta), arena, |key, value| {
-            self.set(key, value)
-        })?;
+        let pk_value_ty = table
+            .primary_keys_type()
+            .as_slice()
+            .iter()
+            .cloned()
+            .map(IndexValType::from)
+            .collect();
+        table.add_index_meta(
+            "pk_index".to_string(),
+            primary_keys,
+            pk_value_ty,
+            pk_index_ty,
+            arena,
+        )?;
+
+        for (i, key) in composite_unique_keys.iter().enumerate() {
+            let column_ids = key
+                .column_positions
+                .iter()
+                .map(|&position| {
+                    table
+                        .column_ref(position)
+                        .and_then(|column| arena.column(column).id())
+                        .ok_or(DatabaseError::InvalidIndex)
+                })
+                .collect::<Result<_, _>>()?;
+            let name = format!("uk_composite_index_{}", i + 1);
+            let value_ty = key.index_val_ty.clone();
+            table.add_index_meta(name, column_ids, value_ty, IndexType::Unique, arena)?;
+        }
+
+        for &meta_ref in table.indexes() {
+            let meta = arena.index(meta_ref);
+            table_codec.with_index_meta(table_id, meta.id, Some(meta), arena, |key, value| {
+                self.set(key, value)
+            })?;
+        }
 
         Ok(())
     }
@@ -2087,10 +1552,7 @@ impl TupleMapping {
         if matches!(meta.ty, IndexType::PrimaryKey { .. }) {
             return None;
         }
-        let tuple_len = match &meta.value_ty {
-            LogicalType::Tuple(tys) => tys.len(),
-            _ => 1,
-        };
+        let tuple_len = meta.value_ty.len();
         let columns_len = deserializers.read_columns().count();
         match indices {
             Some(slots) => Some(TupleMapping::new(slots.iter().copied(), tuple_len)),
@@ -2142,11 +1604,6 @@ impl<T: StorageTransaction> IndexImplParams<'_, T> {
     #[inline]
     pub(crate) fn index_meta(&self) -> &IndexMeta {
         self.meta_arena.index(self.index_meta)
-    }
-
-    #[inline]
-    pub(crate) fn value_ty(&self) -> &LogicalType {
-        &self.index_meta().value_ty
     }
 
     #[inline]
@@ -2468,9 +1925,9 @@ impl<T: StorageTransaction> IndexImpl<T> for UniqueIndexImpl {
         encode_min: &mut Bytes,
         encode_max: &mut Bytes,
     ) -> Result<IndexResult<'a, T>, DatabaseError> {
-        let index = Index::new(params.index_meta().id, value.as_slice(), IndexType::Unique);
-        if index_has_null(index.values) {
-            // Keys with a NULL are not unique, so read every entry under the prefix.
+        let meta = params.index_meta();
+        let index = Index::from_meta(meta, value.as_slice());
+        if index.values.len() < meta.column_ids.len() || index.is_unique_with_null() {
             return eq_to_res_scope(
                 table_codec,
                 tuple,
@@ -2509,15 +1966,14 @@ impl<T: StorageTransaction> IndexImpl<T> for UniqueIndexImpl {
         is_upper: bool,
         out: &mut Bytes,
     ) -> Result<(), DatabaseError> {
-        let index = Index::new(params.index_meta().id, value.as_slice(), IndexType::Unique);
+        let index = Index::from_meta(params.index_meta(), value.as_slice());
 
         table_codec
             .with_index(params.table_id, &index, None, async |key, _| {
                 if index.values.len() < params.index_meta().column_ids.len()
-                    || index_has_null(index.values)
+                    || index.is_unique_with_null()
                 {
-                    // A partial UNIQUE key, or one with a NULL (whose entries end with the
-                    // tuple id), bounds a prefix, not one exact index entry.
+                    // Both partial and NULL-containing keys may have multiple entries.
                     encode_bound_key(out, key, is_upper);
                 } else {
                     out.clear();
@@ -2572,7 +2028,7 @@ impl<T: StorageTransaction> IndexImpl<T> for NormalIndexImpl {
         is_upper: bool,
         out: &mut Bytes,
     ) -> Result<(), DatabaseError> {
-        let index = Index::new(params.index_meta().id, value.as_slice(), IndexType::Normal);
+        let index = Index::from_meta(params.index_meta(), value.as_slice());
         table_codec
             .with_index(params.table_id, &index, None, async |key, _| {
                 encode_bound_key(out, key, is_upper);
@@ -2625,11 +2081,7 @@ impl<T: StorageTransaction> IndexImpl<T> for CompositeIndexImpl {
         is_upper: bool,
         out: &mut Bytes,
     ) -> Result<(), DatabaseError> {
-        let index = Index::new(
-            params.index_meta().id,
-            value.as_slice(),
-            IndexType::Composite,
-        );
+        let index = Index::from_meta(params.index_meta(), value.as_slice());
         table_codec
             .with_index(params.table_id, &index, None, async |key, _| {
                 encode_bound_key(out, key, is_upper);
@@ -2650,13 +2102,13 @@ impl<T: StorageTransaction> IndexImpl<T> for CoveredIndexImpl {
         params: &IndexImplParams<'_, T>,
         cover_mapping: Option<&TupleMapping>,
     ) -> Result<(), DatabaseError> {
-        let ty = params.value_ty();
+        let types = &params.index_meta().value_ty;
         match cover_mapping {
             Some(mapping) => TableCodec::decode_index_into(
                 tuple,
                 key,
                 value,
-                ty,
+                types,
                 &mapping.as_ref(),
                 params.with_pk,
             ),
@@ -2664,7 +2116,7 @@ impl<T: StorageTransaction> IndexImpl<T> for CoveredIndexImpl {
                 tuple,
                 key,
                 value,
-                ty,
+                types,
                 &OrderedMapping,
                 params.with_pk,
             ),
@@ -2700,11 +2152,7 @@ impl<T: StorageTransaction> IndexImpl<T> for CoveredIndexImpl {
         is_upper: bool,
         out: &mut Bytes,
     ) -> Result<(), DatabaseError> {
-        let index = Index::new(
-            params.index_meta().id,
-            value.as_slice(),
-            params.index_meta().ty,
-        );
+        let index = Index::from_meta(params.index_meta(), value.as_slice());
         table_codec
             .with_index(params.table_id, &index, None, async |key, _| {
                 encode_bound_key(out, key, is_upper);
@@ -3342,10 +2790,10 @@ pub(crate) async fn new_test_storage() -> TestStorage {
 
 // The async path's stand-in for `DataBaseBuilder::build_in_memory` in unit tests.
 #[cfg(all(test, feature = "async"))]
-impl crate::db::DataBaseBuilder {
+impl<D: crate::dialect::SqlDialect> crate::db::DataBaseBuilder<D> {
     pub(crate) async fn build_in_memory(
         self,
-    ) -> Result<crate::db::Database<TestStorage>, DatabaseError> {
+    ) -> Result<crate::db::Database<TestStorage, D>, DatabaseError> {
         self.build_with_storage(new_test_storage().await)
     }
 }
@@ -3609,7 +3057,12 @@ mod test {
         let mut table_codec = TableCodec::default();
         let table_name = "t1".to_string();
         let table = transaction
-            .load_table(&mut table_codec, table_arena.borrow_mut(), &table_name)
+            .load_table(
+                &mut table_codec,
+                table_arena.borrow_mut(),
+                &table_name,
+                &mut Default::default(),
+            )
             .await?
             .ok_or(DatabaseError::TableNotFound)?;
         reloaded_names.insert_table(&mut reloaded_table_cache, table);
@@ -3809,7 +3262,9 @@ mod test {
                 "t1",
                 "i1".to_string(),
                 vec![c3_column_id],
+                vec![LogicalType::Integer.into()],
                 IndexType::Normal,
+                &mut Default::default(),
             )
             .await?;
         let table = table.transplant_to_table_arena(&plan_arena)?;
@@ -3822,7 +3277,9 @@ mod test {
                 "t1",
                 "i2".to_string(),
                 vec![c3_column_id, c2_column_id],
+                vec![LogicalType::Integer.into(), LogicalType::Boolean.into()],
                 IndexType::Composite,
+                &mut Default::default(),
             )
             .await?;
         let table = table.transplant_to_table_arena(&plan_arena)?;
@@ -3840,6 +3297,7 @@ mod test {
             assert_eq!(i1_meta.column_ids, vec![c3_column_id]);
             assert_eq!(i1_meta.table_id, 0);
             assert_eq!(i1_meta.pk_ty, LogicalType::Integer);
+            assert_eq!(i1_meta.value_ty, vec![LogicalType::Integer.into()]);
             assert_eq!(i1_meta.name, "i1".to_string());
             assert_eq!(i1_meta.ty, IndexType::Normal);
 
@@ -3848,6 +3306,10 @@ mod test {
             assert_eq!(i2_meta.column_ids, vec![c3_column_id, c2_column_id]);
             assert_eq!(i2_meta.table_id, 0);
             assert_eq!(i2_meta.pk_ty, LogicalType::Integer);
+            assert_eq!(
+                i2_meta.value_ty,
+                vec![LogicalType::Integer.into(), LogicalType::Boolean.into()]
+            );
             assert_eq!(i2_meta.name, "i2".to_string());
             assert_eq!(i2_meta.ty, IndexType::Composite);
 
@@ -3858,7 +3320,12 @@ mod test {
         let mut reloaded_table_cache = crate::storage::TableCache::default();
         let table_name = "t1".to_string();
         let table = transaction
-            .load_table(&mut table_codec, table_arena.borrow_mut(), &table_name)
+            .load_table(
+                &mut table_codec,
+                table_arena.borrow_mut(),
+                &table_name,
+                &mut Default::default(),
+            )
             .await?
             .ok_or(DatabaseError::TableNotFound)?;
         reloaded_names.insert_table(&mut reloaded_table_cache, table);
@@ -3882,14 +3349,28 @@ mod test {
             assert!(iter.try_next().await?.is_none());
         }
         match transaction
-            .drop_index(&mut table_codec, &mut plan_arena, "t1", "pk_index", false)
+            .drop_index(
+                &mut table_codec,
+                &mut plan_arena,
+                "t1",
+                "pk_index",
+                false,
+                &mut Default::default(),
+            )
             .await
         {
             Err(DatabaseError::InvalidIndex) => (),
             _ => unreachable!(),
         }
         if let Some((table, _)) = transaction
-            .drop_index(&mut table_codec, &mut plan_arena, "t1", "i1", false)
+            .drop_index(
+                &mut table_codec,
+                &mut plan_arena,
+                "t1",
+                "i1",
+                false,
+                &mut Default::default(),
+            )
             .await?
         {
             let table = table.transplant_to_table_arena(&plan_arena)?;
@@ -3984,7 +3465,9 @@ mod test {
                 "t1",
                 "i1".to_string(),
                 vec![c3_column_id],
+                vec![LogicalType::Integer.into()],
                 IndexType::Normal,
+                &mut Default::default(),
             )
             .await?;
         let table = table.transplant_to_table_arena(&plan_arena)?;
@@ -4233,7 +3716,7 @@ mod test {
                 &table_name,
                 &new_column,
                 false,
-                None,
+                &mut Default::default(),
             )
             .await?;
         let table = table.transplant_to_table_arena(&plan_arena)?;
@@ -4247,7 +3730,7 @@ mod test {
                     &table_name,
                     &new_column,
                     false,
-                    None,
+                    &mut Default::default(),
                 )
                 .await
                 .is_err());
@@ -4260,7 +3743,7 @@ mod test {
                         &table_name,
                         &new_column,
                         true,
-                        None,
+                        &mut Default::default(),
                     )
                     .await?
                     .1
@@ -4285,7 +3768,13 @@ mod test {
             assert_eq!(table_arena.borrow().column(column), &new_column);
         }
         let table = transaction
-            .drop_column(&mut table_codec, &mut plan_arena, &table_name, "c4")
+            .drop_column(
+                &mut table_codec,
+                &mut plan_arena,
+                &table_name,
+                "c4",
+                &mut Default::default(),
+            )
             .await?;
         let table = table.transplant_to_table_arena(&plan_arena)?;
         names.insert_table(&mut table_cache, table);
@@ -4303,7 +3792,9 @@ mod test {
     #[test]
     async fn test_view_create_drop() -> Result<(), DatabaseError> {
         let table_state = build_t1_table().await?;
-        let function_registry = crate::function::registry::FunctionRegistry::new();
+        let scala_functions = Default::default();
+        let table_functions = Default::default();
+        let aggregate_functions = Default::default();
 
         let view_name: TableName = "v1".to_string();
         let mut plan_arena = PlanArena::new(&table_state.table_arena);
@@ -4333,7 +3824,9 @@ mod test {
                     &names,
                     &table_state.table_arena.borrow().tables,
                     &view_cache,
-                    &function_registry,
+                    &scala_functions,
+                    &table_functions,
+                    &aggregate_functions,
                     &view_name,
                 )?
                 .unwrap()
@@ -4345,7 +3838,9 @@ mod test {
                     &names,
                     &crate::storage::TableCache::default(),
                     &view_cache,
-                    &function_registry,
+                    &scala_functions,
+                    &table_functions,
+                    &aggregate_functions,
                     &view_name,
                 )?
                 .unwrap()
@@ -4368,7 +3863,9 @@ mod test {
                 &names,
                 &table_state.table_arena.borrow().tables,
                 &view_cache,
-                &function_registry,
+                &scala_functions,
+                &table_functions,
+                &aggregate_functions,
                 &view_name,
             )?
             .is_none());

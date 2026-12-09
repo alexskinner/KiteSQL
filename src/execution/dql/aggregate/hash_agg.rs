@@ -123,8 +123,7 @@ impl<'a, T: StorageTransaction + 'a> ExecutorNode<'a, T> for HashAggExecutor<'a>
                         groups.insert_unique(hash, group, |&group| {
                             hasher.hash_one(&keys[group * len..][..len])
                         });
-                        let registry = arena.function_registry();
-                        push_accumulators(&mut self.accs, self.agg_calls, plan_arena, registry)?;
+                        push_accumulators(&mut self.accs, self.agg_calls, plan_arena)?;
                         group
                     }
                 };
@@ -235,6 +234,7 @@ mod test {
             distinct: false,
             kind: AggKind::Sum,
             args: vec![agg_arg],
+            order_by: Vec::new(),
             ty: LogicalType::Integer,
         });
         let plan = LogicalPlan::new(

@@ -847,37 +847,35 @@ mod tests {
         database.analyze("t1").await?;
 
         let transaction = database.storage.transaction()?;
-        let catalog_ref = database.state.catalog();
-        let catalog = catalog_ref.view();
-        let arena_borrow = catalog.arena.borrow();
         let c1_column = transaction
-            .table(&arena_borrow.names, &arena_borrow.tables, "t1")?
+            .table(database.state.names(), database.state.table_cache(), "t1")?
             .unwrap()
             .get_column_by_name("c1")
             .unwrap();
-        let mut plan_arena = crate::planner::PlanArena::new(catalog.arena);
+        let mut plan_arena = crate::planner::PlanArena::new(database.state.table_arena());
         let sort_fields = vec![SortField::new(
             plan_arena.alloc_expression(ScalarExpression::column_expr(c1_column, 0)),
             true,
             false,
         )];
-        let function_registry = crate::function::registry::FunctionRegistry::new();
-        #[cfg(feature = "parser")]
-        let generic_dialect = crate::dialect::GenericSqlDialect::new();
+        let scala_functions = Default::default();
+        let table_functions = Default::default();
+        let aggregate_functions = Default::default();
         let mut binder = Binder::new(
             BinderContext::new(
-                &arena_borrow.names,
-                &arena_borrow.tables,
-                &arena_borrow.views,
+                database.state.names(),
+                database.state.table_cache(),
+                database.state.view_cache(),
                 &transaction,
-                &function_registry,
-                #[cfg(feature = "parser")]
-                &generic_dialect,
+                &scala_functions,
+                &table_functions,
+                &aggregate_functions,
+                database.state.dialect(),
             ),
             &[],
             None,
         );
-        let stmt = crate::parser::parse_sql(
+        let stmt = crate::parser::generic::parse_sql(
             "select c1, c3 from t1 inner join t2 on c1 = c3 where (c1 > 40 or c1 = 2) and c3 > 22",
         )?;
         let stmt = stmt.into_iter().next().unwrap();
@@ -912,7 +910,7 @@ mod tests {
             .build();
 
         let best_plan = pipeline.instantiate(plan).find_best(
-            Some(&StatisticMetaLoader::new(database.state.catalog().meta())),
+            Some(&StatisticMetaLoader::new(database.state.meta_cache())),
             &mut plan_arena,
         )?;
 

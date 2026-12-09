@@ -9,6 +9,7 @@ use crate::db::{
     AsyncIter, BindSource, Database, DatabaseIter, Executor, OrmIter, ResultIter, ResultRow,
     Transaction, TransactionIter, TxnOrmIter, TxnResultIter, TxnValue,
 };
+use crate::dialect::SqlDialect;
 use crate::errors::DatabaseError;
 pub use crate::expression::agg::AggKind;
 use crate::expression::window::WindowFunctionKind;
@@ -599,7 +600,7 @@ where
         args: Vec<ExprRef>,
     ) -> Result<CtxExpression<'bind, 'parent, 'arena, T, A>, DatabaseError> {
         self.binder()
-            .bind_aggregate_function(kind, args, false, self.arena())
+            .bind_aggregate_function(kind, args, false, &[], self.arena())
             .map(|expr| self.alloc(expr))
     }
 
@@ -1053,9 +1054,9 @@ where
 {
     static EMPTY_BIND_PARAMS: &[(usize, LogicalType)] = &[];
     executor
-        .execute(read_only, |state, catalog, tx| {
+        .execute(read_only, |state, tx| {
             state
-                .build_plan_in(catalog, EMPTY_BIND_PARAMS, tx, |binder, arena| {
+                .build_plan(EMPTY_BIND_PARAMS, tx, |binder, arena| {
                     let mut context = OrmContext { binder, arena };
                     build(&mut context)
                 })
@@ -1959,7 +1960,7 @@ where
             return Err(DatabaseError::ColumnsEmpty);
         }
         self.binder
-            .bind_update(table_name, self.value_exprs, plan, 0, self.arena)
+            .bind_update(table_name, self.value_exprs, plan, self.arena)
     }
 }
 
@@ -2669,16 +2670,7 @@ where
         Cow::Owned(targets)
     };
 
-    binder.bind_insert_query(
-        crate::binder::insert::InsertQueryParams {
-            table_name,
-            input_plan,
-            targets: &targets,
-            is_overwrite: overwrite,
-            on_duplicate_key_update: None,
-        },
-        arena,
-    )
+    binder.bind_insert_query(table_name, input_plan, &targets, overwrite, arena)
 }
 
 fn bind_orm_insert_model<'bind, 'parent, 'arena, T, A, M>(
@@ -2720,17 +2712,7 @@ where
         row.push(arena.alloc_expression(ScalarExpression::Constant(value)));
     }
 
-    binder.bind_insert_values(
-        crate::binder::insert::InsertValuesParams {
-            table_name,
-            targets: schema_ref,
-            rows: row,
-            row_count: 1,
-            is_overwrite: false,
-            on_duplicate_key_update: None,
-        },
-        arena,
-    )
+    binder.bind_insert_values(table_name, schema_ref, row, 1, false, arena)
 }
 
 fn describe_text_value(value: Option<DataValue>) -> String {
@@ -3549,9 +3531,9 @@ fn extract_projected_tuple<T: FromQueryTuple>(
 #[maybe_async]
 async fn orm_analyze<E: BindSource, M: Model>(executor: E) -> Result<(), DatabaseError> {
     executor
-        .execute(false, |state, catalog, tx| {
+        .execute(false, |state, tx| {
             state
-                .build_plan_in(catalog, &[], tx, |binder, arena| {
+                .build_plan(&[], tx, |binder, arena| {
                     binder.bind_analyze(M::table_name(), arena)
                 })
                 .map(Executor::from_plan)
@@ -3565,9 +3547,9 @@ async fn orm_analyze<E: BindSource, M: Model>(executor: E) -> Result<(), Databas
 async fn orm_insert<E: BindSource, M: Model>(executor: E, model: &M) -> Result<(), DatabaseError> {
     let params = model.params();
     executor
-        .execute(false, |state, catalog, tx| {
+        .execute(false, |state, tx| {
             state
-                .build_plan_in(catalog, &[], tx, |binder, arena| {
+                .build_plan(&[], tx, |binder, arena| {
                     bind_orm_insert_model::<_, _, M>(binder, params, arena)
                 })
                 .map(Executor::from_plan)
@@ -4144,7 +4126,6 @@ mod tests {
                 },
             ])
             .await?;
-        // 100 buckets over 3 rows: clamped to 3 buckets instead of failing.
         database.analyze_model::<OrmUnitUser>().await?;
 
         assert_eq!(
@@ -4238,7 +4219,6 @@ mod tests {
             plan,
             concat!(
                 "Projection [orm_unit_users.name] [Project => (Sort Option: Follow)] ",
-                // ANALYZE now succeeds on 6 rows, so the planner has statistics and uses the pk.
                 "TableScan orm_unit_users -> [orm_unit_users.id, orm_unit_users.name] ",
                 "[IndexScan By pk_index => [4, +inf) => (Sort Option: OrderBy: ",
                 "(orm_unit_users.id Asc Nulls Last) ignore_prefix_len: 0)]"

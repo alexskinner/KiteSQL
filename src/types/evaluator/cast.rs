@@ -104,6 +104,7 @@ fn cast_type_code(ty: &LogicalType) -> u16 {
         LogicalType::Decimal(_, _) => unreachable!("DECIMAL requires the `decimal` feature"),
         LogicalType::Tuple(_) => CAST_TUPLE,
         LogicalType::Varbinary(_) => CAST_BINARY,
+        LogicalType::Any => unreachable!("`Any` is rejected by `cast_create`"),
     }
 }
 
@@ -177,8 +178,15 @@ pub(crate) fn to_varchar(
 
 #[macro_export]
 macro_rules! numeric_to_boolean_cast {
-    ($value:expr) => {
-        Ok($crate::types::value::DataValue::Boolean($value != 0))
+    ($value:expr, $from:expr) => {
+        match $value {
+            0 => Ok($crate::types::value::DataValue::Boolean(false)),
+            1 => Ok($crate::types::value::DataValue::Boolean(true)),
+            _ => Err($crate::types::evaluator::cast::cast_fail(
+                $from,
+                $crate::types::LogicalType::Boolean,
+            )),
+        }
     };
 }
 
@@ -301,10 +309,10 @@ macro_rules! define_cast_evaluator {
 
 #[macro_export]
 macro_rules! define_integer_cast_evaluators {
-    ($prefix:ident, $variant:ident, $src_ty:ty) => {
+    ($prefix:ident, $variant:ident, $src_ty:ty, $from_ty:expr) => {
         paste::paste! {
             $crate::define_cast_evaluator!([<$prefix:snake _to_boolean_cast_eval>], $crate::types::value::DataValue::$variant(value) => {
-                $crate::numeric_to_boolean_cast!(value)
+                $crate::numeric_to_boolean_cast!(value, $from_ty)
             });
             $crate::define_cast_evaluator!([<$prefix:snake _to_tinyint_cast_eval>], $crate::types::value::DataValue::$variant(value) => {
                 Ok($crate::types::value::DataValue::Int8(i8::try_from(value)?))
@@ -555,6 +563,9 @@ pub fn cast_create(
     from: &LogicalType,
     to: &LogicalType,
 ) -> Result<CastEvaluatorRef, DatabaseError> {
+    if matches!(from, LogicalType::Any) || matches!(to, LogicalType::Any) {
+        return Err(cast_fail(from.clone(), to.clone()));
+    }
     if from == to {
         return Ok(CastEvaluatorRef::new(
             cast_pos(from, to),
@@ -622,9 +633,6 @@ pub fn cast_create(
         (LogicalType::USmallint, _) => build_integer_cast!(cast_ref, UInt16, to, from),
         (LogicalType::UInteger, _) => build_integer_cast!(cast_ref, UInt32, to, from),
         (LogicalType::UBigint, _) => build_integer_cast!(cast_ref, UInt64, to, from),
-        (LogicalType::Float, LogicalType::Boolean) => {
-            cast_ref!(from, to)
-        }
         (LogicalType::Float, LogicalType::Tinyint) => {
             cast_ref!(from, to)
         }
@@ -661,9 +669,6 @@ pub fn cast_create(
         #[cfg(feature = "decimal")]
         (LogicalType::Float, LogicalType::Decimal(precision, scale)) => {
             cast_decimal_ref!(from, to, *precision, *scale)
-        }
-        (LogicalType::Double, LogicalType::Boolean) => {
-            cast_ref!(from, to)
         }
         (LogicalType::Double, LogicalType::Float) => {
             cast_ref!(from, to)
@@ -773,9 +778,6 @@ pub fn cast_create(
         (LogicalType::Date, LogicalType::DateTime) => {
             cast_ref!(from, to)
         }
-        (LogicalType::Date | LogicalType::DateTime, LogicalType::Bigint | LogicalType::Double) => {
-            cast_ref!(from, to)
-        }
         (LogicalType::DateTime, LogicalType::Char(_, _)) => {
             cast_string_ref!(from, to, Some(char_params(to).0), char_params(to).1)
         }
@@ -823,8 +825,10 @@ pub fn cast_create(
         }
         #[cfg(feature = "decimal")]
         (LogicalType::Decimal(_, _), to) => match to {
-            LogicalType::Boolean
-            | LogicalType::Float
+            LogicalType::Decimal(precision, scale) => {
+                cast_decimal_ref!(from, to, *precision, *scale)
+            }
+            LogicalType::Float
             | LogicalType::Double
             | LogicalType::Tinyint
             | LogicalType::Smallint
@@ -834,9 +838,6 @@ pub fn cast_create(
             | LogicalType::USmallint
             | LogicalType::UInteger
             | LogicalType::UBigint => cast_ref!(from, to),
-            LogicalType::Decimal(precision, scale) => {
-                cast_decimal_ref!(from, to, *precision, *scale)
-            }
             LogicalType::Char(len, unit) => cast_string_ref!(from, to, Some(*len), *unit),
             LogicalType::Varchar(len, unit) => cast_string_ref!(from, to, *len, *unit),
             _ => Err(cast_fail(from.clone(), to.clone())),
@@ -890,20 +891,6 @@ fn decimal_param(params: &CastEvaluatorParams) -> (Option<u8>, Option<u8>) {
         unreachable!("cast evaluator must have decimal parameters")
     };
     (*precision, *scale)
-}
-
-/// Round (half away from zero) and pad a DECIMAL value to the target scale. Plans serialised
-/// before string/decimal → DECIMAL casts carried their precision and scale use `Unit` params and
-/// keep the old unscaled behaviour.
-#[cfg(feature = "decimal")]
-fn with_decimal_scale(value: DataValue, params: &CastEvaluatorParams) -> DataValue {
-    match (value, params) {
-        (DataValue::Decimal(mut decimal), CastEvaluatorParams::Decimal { scale, .. }) => {
-            DataValue::decimal_round_f(scale, &mut decimal);
-            DataValue::Decimal(decimal)
-        }
-        (value, _) => value,
-    }
 }
 
 #[cfg(feature = "time")]
@@ -1053,7 +1040,6 @@ impl CastEvaluatorRef {
             (CAST_USMALLINT, _) => eval_integer_cast_by_pos!(Uint16, to_code, params, value),
             (CAST_UINTEGER, _) => eval_integer_cast_by_pos!(Uint32, to_code, params, value),
             (CAST_UBIGINT, _) => eval_integer_cast_by_pos!(Uint64, to_code, params, value),
-            (CAST_FLOAT, CAST_BOOLEAN) => run!(float32_to_boolean_cast_eval),
             (CAST_FLOAT, CAST_TINYINT) => run!(float32_to_tinyint_cast_eval),
             (CAST_FLOAT, CAST_UTINYINT) => run!(float32_to_utinyint_cast_eval),
             (CAST_FLOAT, CAST_SMALLINT) => run!(float32_to_smallint_cast_eval),
@@ -1077,7 +1063,6 @@ impl CastEvaluatorRef {
                 let (precision, scale) = decimal_param(params);
                 run!(float32_to_decimal_cast_eval { precision, scale })
             }
-            (CAST_DOUBLE, CAST_BOOLEAN) => run!(float64_to_boolean_cast_eval),
             (CAST_DOUBLE, CAST_FLOAT) => run!(float64_to_float_cast_eval),
             (CAST_DOUBLE, CAST_TINYINT) => run!(float64_to_tinyint_cast_eval),
             (CAST_DOUBLE, CAST_UTINYINT) => run!(float64_to_utinyint_cast_eval),
@@ -1138,7 +1123,8 @@ impl CastEvaluatorRef {
             }
             #[cfg(feature = "decimal")]
             (CAST_CHAR | CAST_VARCHAR, CAST_DECIMAL) => {
-                run!(utf8_to_decimal_cast_eval).map(|value| with_decimal_scale(value, params))
+                let (_, scale) = decimal_param(params);
+                run!(utf8_to_decimal_cast_eval { scale })
             }
             #[cfg(feature = "time")]
             (CAST_DATE, CAST_CHAR) => {
@@ -1154,10 +1140,6 @@ impl CastEvaluatorRef {
             #[cfg(feature = "time")]
             (CAST_DATE, CAST_DATETIME) => run!(date32_to_datetime_cast_eval),
             #[cfg(feature = "time")]
-            (CAST_DATE, CAST_BIGINT) => run!(date32_to_bigint_cast_eval),
-            #[cfg(feature = "time")]
-            (CAST_DATE, CAST_DOUBLE) => run!(date32_to_double_cast_eval),
-            #[cfg(feature = "time")]
             (CAST_DATETIME, CAST_CHAR) => {
                 let (len, unit) = string_param(params);
                 let len = len.expect("char cast must have fixed length");
@@ -1170,10 +1152,6 @@ impl CastEvaluatorRef {
             }
             #[cfg(feature = "time")]
             (CAST_DATETIME, CAST_DATE) => run!(date64_to_date_cast_eval),
-            #[cfg(feature = "time")]
-            (CAST_DATETIME, CAST_BIGINT) => run!(date64_to_bigint_cast_eval),
-            #[cfg(feature = "time")]
-            (CAST_DATETIME, CAST_DOUBLE) => run!(date64_to_double_cast_eval),
             #[cfg(feature = "time")]
             (CAST_DATETIME, CAST_TIME) => run!(date64_to_time_cast_eval {
                 precision: precision_param(params)
@@ -1224,11 +1202,12 @@ impl CastEvaluatorRef {
             }
             #[cfg(feature = "decimal")]
             (CAST_DECIMAL, to_code) => match to_code {
-                CAST_BOOLEAN => run!(decimal_to_boolean_cast_eval),
                 CAST_FLOAT => run!(decimal_to_float_cast_eval),
                 CAST_DOUBLE => run!(decimal_to_double_cast_eval),
-                CAST_DECIMAL => run!(decimal_to_decimal_cast_eval)
-                    .map(|value| with_decimal_scale(value, params)),
+                CAST_DECIMAL => {
+                    let (_, scale) = decimal_param(params);
+                    run!(decimal_to_decimal_cast_eval { scale })
+                }
                 CAST_CHAR => {
                     let (len, unit) = string_param(params);
                     let len = len.expect("char cast must have fixed length");
@@ -2260,75 +2239,6 @@ mod test {
             ),
             Err(DatabaseError::CastFail { .. })
         ));
-    }
-
-    #[cfg(feature = "decimal")]
-    #[test]
-    fn test_decimal_casts_take_the_target_scale() -> Result<(), DatabaseError> {
-        let shown = |from: LogicalType,
-                     to: LogicalType,
-                     value: DataValue|
-         -> Result<String, DatabaseError> {
-            Ok(cast_eval(from, to, value)?.to_string())
-        };
-        let d = |p, s| LogicalType::Decimal(Some(p), Some(s));
-        let text = LogicalType::Varchar(None, CharLengthUnits::Characters);
-        // pad to the scale
-        assert_eq!(
-            shown(text.clone(), d(3, 2), DataValue::from("1.2".to_string()))?,
-            "1.20"
-        );
-        assert_eq!(
-            shown(
-                LogicalType::Double,
-                d(22, 2),
-                DataValue::Float64(OrderedFloat(-1e18))
-            )?,
-            "-1000000000000000000.00"
-        );
-        assert_eq!(
-            shown(
-                LogicalType::Double,
-                d(10, 6),
-                DataValue::Float64(OrderedFloat(1.1))
-            )?,
-            "1.100000"
-        );
-        assert_eq!(
-            shown(LogicalType::Integer, d(5, 3), DataValue::Int32(2))?,
-            "2.000"
-        );
-        assert_eq!(
-            shown(
-                LogicalType::Decimal(None, None),
-                d(5, 2),
-                DataValue::Decimal(Decimal::new(22, 1))
-            )?,
-            "2.20"
-        );
-        // round half away from zero when the scale shrinks
-        assert_eq!(
-            shown(text.clone(), d(5, 2), DataValue::from("1.235".to_string()))?,
-            "1.24"
-        );
-        assert_eq!(
-            shown(
-                LogicalType::Decimal(None, None),
-                d(5, 1),
-                DataValue::Decimal(Decimal::new(-125, 2))
-            )?,
-            "-1.3"
-        );
-        // no scale given: value unchanged
-        assert_eq!(
-            shown(
-                text,
-                LogicalType::Decimal(None, None),
-                DataValue::from("1.2".to_string())
-            )?,
-            "1.2"
-        );
-        Ok(())
     }
 
     #[cfg(feature = "decimal")]

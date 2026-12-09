@@ -13,10 +13,8 @@
 // limitations under the License.
 
 pub(crate) mod abs;
-#[cfg(test)]
-mod aggregate_tests;
 pub(crate) mod char_length;
-pub(crate) mod core;
+pub(crate) mod concat_ws;
 #[cfg(feature = "time")]
 pub(crate) mod current_date;
 #[cfg(feature = "time")]
@@ -24,6 +22,4 @@ pub(crate) mod current_timestamp;
 pub(crate) mod lower;
 pub(crate) mod numbers;
 pub(crate) mod octet_length;
-pub mod pack;
-pub mod registry;
 pub(crate) mod upper;

@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::expression::function::aggregate::ArcAggFunctionImpl;
+use crate::types::{CharLengthUnits, LogicalType};
 use kite_sql_serde_macros::ReferenceSerialization;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, ReferenceSerialization)]
@@ -25,46 +27,8 @@ pub enum AggKind {
     Total,
     /// SQLite `group_concat()`: non-NULL values joined with `,`.
     GroupConcat,
-    /// User-defined aggregate function, identified by name and input type
-    Udf(AggFnId),
-    /// `group_concat()` with a separator other than `,`, or with an ORDER BY. Its arguments are
-    /// the value followed by one sort key per [`GroupConcatOptions::order_by`] entry.
-    /// (A new variant, so plans stored with plain [`AggKind::GroupConcat`] still decode.)
-    GroupConcatWith(GroupConcatOptions),
-}
-
-/// How `group_concat()` joins its values: the separator, and the order of the values.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, ReferenceSerialization)]
-pub struct GroupConcatOptions {
-    pub separator: String,
-    pub order_by: Vec<GroupConcatOrder>,
-}
-
-/// The direction of one `group_concat()` sort key, as in a query's ORDER BY.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, ReferenceSerialization)]
-pub struct GroupConcatOrder {
-    pub asc: bool,
-    pub nulls_first: bool,
-}
-
-impl GroupConcatOptions {
-    pub const DEFAULT_SEPARATOR: &'static str = ",";
-
-    /// The aggregate kind for these options: plain [`AggKind::GroupConcat`] for the default.
-    pub fn into_kind(self) -> AggKind {
-        if self.separator == Self::DEFAULT_SEPARATOR && self.order_by.is_empty() {
-            AggKind::GroupConcat
-        } else {
-            AggKind::GroupConcatWith(self)
-        }
-    }
-}
-
-/// Identifier for a user-defined aggregate function
-#[derive(Debug, Clone, PartialEq, Eq, Hash, ReferenceSerialization)]
-pub struct AggFnId {
-    pub name: String,
-    pub arg_types: Vec<crate::types::LogicalType>,
+    /// A user-defined aggregate.
+    Udf(ArcAggFunctionImpl),
 }
 
 impl AggKind {
@@ -81,16 +45,50 @@ impl AggKind {
         }
     }
 
-    pub(crate) fn name(&self) -> std::borrow::Cow<'static, str> {
+    pub(crate) fn name(&self) -> &str {
         match self {
-            Self::Avg => "avg".into(),
-            Self::Max => "max".into(),
-            Self::Min => "min".into(),
-            Self::Sum => "sum".into(),
-            Self::Count => "count".into(),
-            Self::Total => "total".into(),
-            Self::GroupConcat | Self::GroupConcatWith(_) => "group_concat".into(),
-            Self::Udf(id) => id.name.clone().into(),
+            Self::Avg => "avg",
+            Self::Max => "max",
+            Self::Min => "min",
+            Self::Sum => "sum",
+            Self::Count => "count",
+            Self::Total => "total",
+            Self::GroupConcat => "group_concat",
+            Self::Udf(function) => &function.summary().name,
+        }
+    }
+
+    pub(crate) fn row_args(&self, args: usize) -> usize {
+        match self {
+            AggKind::GroupConcat => 1,
+            AggKind::Udf(function) => function.row_args(args).min(args),
+            _ => args,
+        }
+    }
+
+    pub(crate) fn takes_separator(&self) -> bool {
+        match self {
+            AggKind::GroupConcat => true,
+            AggKind::Udf(function) => function.takes_separator(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn return_type(&self, arg: &LogicalType) -> LogicalType {
+        match self {
+            Self::Count => LogicalType::Bigint,
+            // Text is summed by its numeric prefix, as in SQLite.
+            Self::Sum if matches!(arg, LogicalType::Varchar(..) | LogicalType::Char(..)) => {
+                LogicalType::Double
+            }
+            Self::Sum | Self::Min | Self::Max => arg.clone(),
+            // An exact average of exact values, as in PostgreSQL; others are averaged as floats.
+            Self::Avg if matches!(arg, LogicalType::Decimal(..)) => {
+                LogicalType::Decimal(None, None)
+            }
+            Self::Avg | Self::Total => LogicalType::Double,
+            Self::GroupConcat => LogicalType::Varchar(None, CharLengthUnits::Characters),
+            Self::Udf(function) => function.return_type().clone(),
         }
     }
 
@@ -102,45 +100,14 @@ impl AggKind {
             AggKind::Sum => true,
             AggKind::Count => true,
             AggKind::Total => true,
-            AggKind::GroupConcat | AggKind::GroupConcatWith(_) => true,
-            AggKind::Udf(_) => false, // Default: no DISTINCT for UDAFs
+            AggKind::GroupConcat => true,
+            AggKind::Udf(_) => false,
         }
     }
 }
 
-// GRCOV_EXCL_START
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
-    use super::{AggKind, GroupConcatOptions, GroupConcatOrder};
-
-    #[test]
-    fn test_group_concat_options_into_kind() {
-        let plain = GroupConcatOptions {
-            separator: ",".to_string(),
-            order_by: Vec::new(),
-        };
-        // The default stays the original kind, so stored plans keep their encoding.
-        assert_eq!(plain.clone().into_kind(), AggKind::GroupConcat);
-
-        let separator = GroupConcatOptions {
-            separator: "|".to_string(),
-            ..plain.clone()
-        };
-        assert_eq!(
-            separator.clone().into_kind(),
-            AggKind::GroupConcatWith(separator)
-        );
-        let ordered = GroupConcatOptions {
-            order_by: vec![GroupConcatOrder {
-                asc: false,
-                nulls_first: false,
-            }],
-            ..plain
-        };
-        let kind = ordered.clone().into_kind();
-        assert_eq!(kind, AggKind::GroupConcatWith(ordered));
-        assert_eq!(kind.name(), "group_concat");
-        assert!(kind.allow_distinct());
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, ReferenceSerialization)]
+pub struct AggOrder {
+    pub asc: bool,
+    pub nulls_first: bool,
 }
-// GRCOV_EXCL_STOP

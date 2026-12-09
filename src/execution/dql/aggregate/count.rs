@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::errors::DatabaseError;
-use crate::execution::dql::aggregate::Accumulator;
+use crate::execution::dql::aggregate::{Accumulator, AggArgs};
 use crate::execution::hash::FxHashSet;
 use crate::types::value::DataValue;
 use std::mem;
@@ -25,15 +25,17 @@ pub struct CountAccumulator {
 impl CountAccumulator {
     pub fn new() -> Self {
         Self {
-            result: DataValue::Int32(0),
+            result: DataValue::Int64(0),
         }
     }
 }
 
 impl Accumulator for CountAccumulator {
-    fn update_value(&mut self, value: &DataValue) -> Result<(), DatabaseError> {
+    fn update_value(&mut self, args: &AggArgs<'_>) -> Result<(), DatabaseError> {
+        let value = args.value()?;
+        let value = value.as_ref();
         if !value.is_null() {
-            let DataValue::Int32(result) = &mut self.result else {
+            let DataValue::Int64(result) = &mut self.result else {
                 unreachable!()
             };
             *result += 1;
@@ -51,7 +53,7 @@ impl Accumulator for CountAccumulator {
     }
 
     fn reset(&mut self) {
-        self.result = DataValue::Int32(0);
+        self.result = DataValue::Int64(0);
     }
 }
 
@@ -64,17 +66,19 @@ impl DistinctCountAccumulator {
     pub fn new() -> Self {
         Self {
             distinct_values: FxHashSet::default(),
-            result: DataValue::Int32(0),
+            result: DataValue::Int64(0),
         }
     }
 }
 
 impl Accumulator for DistinctCountAccumulator {
-    fn update_value(&mut self, value: &DataValue) -> Result<(), DatabaseError> {
+    fn update_value(&mut self, args: &AggArgs<'_>) -> Result<(), DatabaseError> {
+        let value = args.value()?;
+        let value = value.as_ref();
         if !value.is_null() && !self.distinct_values.contains(value) {
             // SAFETY: an executor resets its accumulators before it runs again.
             self.distinct_values.insert(unsafe { value.clone_in_txn() });
-            self.result = DataValue::Int32(self.distinct_values.len() as i32);
+            self.result = DataValue::Int64(self.distinct_values.len() as i64);
         }
 
         Ok(())
@@ -90,7 +94,7 @@ impl Accumulator for DistinctCountAccumulator {
 
     fn reset(&mut self) {
         self.distinct_values.clear();
-        self.result = DataValue::Int32(0);
+        self.result = DataValue::Int64(0);
     }
 }
 
@@ -104,10 +108,10 @@ mod tests {
     fn count_results() -> Result<(), DatabaseError> {
         let mut accumulator = CountAccumulator::new();
         for value in [DataValue::Null, 1.into(), 1.into()] {
-            accumulator.update_value(&value)?;
+            accumulator.update_value(&AggArgs::from_value(&value))?;
         }
-        assert_eq!(accumulator.result(), &DataValue::Int32(2));
-        assert_eq!(accumulator.take_result(), DataValue::Int32(2));
+        assert_eq!(accumulator.result(), &DataValue::Int64(2));
+        assert_eq!(accumulator.take_result(), DataValue::Int64(2));
         Ok(())
     }
 
@@ -115,10 +119,10 @@ mod tests {
     fn distinct_count_results() -> Result<(), DatabaseError> {
         let mut accumulator = DistinctCountAccumulator::new();
         for value in [DataValue::Null, 1.into(), 1.into(), 2.into()] {
-            accumulator.update_value(&value)?;
+            accumulator.update_value(&AggArgs::from_value(&value))?;
         }
-        assert_eq!(accumulator.result(), &DataValue::Int32(2));
-        assert_eq!(accumulator.take_result(), DataValue::Int32(2));
+        assert_eq!(accumulator.result(), &DataValue::Int64(2));
+        assert_eq!(accumulator.take_result(), DataValue::Int64(2));
         Ok(())
     }
 }

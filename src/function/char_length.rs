@@ -36,7 +36,7 @@ impl CharLength {
             summary: FunctionSummary {
                 name: function_name.into(),
                 arg_types,
-                persistence: crate::expression::function::PersistencePolicy::Durable,
+                variadic: false,
             },
         })
     }
@@ -69,7 +69,7 @@ impl ScalarFunctionImpl for CharLength {
     }
 
     fn monotonicity(&self) -> Option<FuncMonotonicity> {
-        None
+        todo!()
     }
 
     fn return_type(&self) -> &LogicalType {

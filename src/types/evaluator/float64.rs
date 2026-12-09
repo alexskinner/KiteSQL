@@ -61,13 +61,6 @@ float64_binary!(
     }
 );
 
-crate::define_cast_evaluator!(float64_to_boolean_cast_eval, DataValue::Float64(value) => {
-    if value.is_nan() {
-        Err(DatabaseError::InvalidValue("NaN cannot be cast to boolean".to_string()))
-    } else {
-        Ok(DataValue::Boolean(value.0 != 0.0))
-    }
-});
 crate::define_cast_evaluator!(float64_to_float_cast_eval, DataValue::Float64(value) => {
     Ok(DataValue::Float32(ordered_float::OrderedFloat(value.0 as f32)))
 });
@@ -143,9 +136,6 @@ float64_binary!(
 float64_binary!(
     float64_divide_binary_eval,
     |v1: &ordered_float::OrderedFloat<f64>, v2: &ordered_float::OrderedFloat<f64>| {
-        if v2.0 == 0.0 && crate::diagnostics::float_division_by_zero() {
-            return DataValue::Null;
-        }
         DataValue::Float64(ordered_float::OrderedFloat(v1.0 / v2.0))
     }
 );

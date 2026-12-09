@@ -19,15 +19,6 @@ use crate::types::LogicalType;
 #[cfg(feature = "decimal")]
 use rust_decimal::prelude::FromPrimitive;
 use std::hint;
-
-crate::define_cast_evaluator!(float32_to_boolean_cast_eval, DataValue::Float32(value) => {
-    if value.is_nan() {
-        Err(DatabaseError::InvalidValue("NaN cannot be cast to boolean".to_string()))
-    } else {
-        Ok(DataValue::Boolean(value.0 != 0.0))
-    }
-});
-
 pub fn float32_minus_unary_eval(value: &DataValue) -> DataValue {
     match value {
         DataValue::Float32(value) => DataValue::Float32(-value),
@@ -71,9 +62,6 @@ float32_binary!(
 float32_binary!(
     float32_divide_binary_eval,
     |v1: &ordered_float::OrderedFloat<f32>, v2: &ordered_float::OrderedFloat<f32>| {
-        if v2.0 == 0.0 && crate::diagnostics::float_division_by_zero() {
-            return DataValue::Null;
-        }
         DataValue::Float64(ordered_float::OrderedFloat(v1.0 as f64 / v2.0 as f64))
     }
 );

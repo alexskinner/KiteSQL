@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use crate::errors::DatabaseError;
-use crate::types::collation::{text_cmp, text_eq};
 use crate::types::evaluator::cast::{to_char, to_varbinary, to_varchar};
 use crate::types::evaluator::DataValue;
 use crate::types::value::{Utf8Str, Utf8Type};
@@ -23,19 +22,6 @@ use ordered_float::OrderedFloat;
 use rust_decimal::Decimal;
 use std::hint;
 use std::str::FromStr;
-
-pub(crate) fn parse_bool_str(s: &str) -> Result<bool, DatabaseError> {
-    let trimmed = s.trim();
-    let lower = trimmed.to_lowercase();
-    match lower.as_str() {
-        "true" | "t" | "yes" | "y" | "on" | "1" => Ok(true),
-        "false" | "f" | "no" | "n" | "off" | "0" => Ok(false),
-        _ => Err(DatabaseError::InvalidValue(format!(
-            "invalid boolean value: '{}'",
-            s
-        ))),
-    }
-}
 
 macro_rules! utf8_binary {
     ($name:ident, $body:expr) => {
@@ -54,73 +40,48 @@ macro_rules! utf8_binary {
 }
 
 utf8_binary!(utf8_gt_binary_eval, |v1: &Utf8Str, v2: &Utf8Str| {
-    DataValue::Boolean(text_cmp(v1, v2).is_gt())
+    DataValue::Boolean(v1 > v2)
 });
 utf8_binary!(utf8_gt_eq_binary_eval, |v1: &Utf8Str, v2: &Utf8Str| {
-    DataValue::Boolean(text_cmp(v1, v2).is_ge())
+    DataValue::Boolean(v1 >= v2)
 });
 utf8_binary!(utf8_lt_binary_eval, |v1: &Utf8Str, v2: &Utf8Str| {
-    DataValue::Boolean(text_cmp(v1, v2).is_lt())
+    DataValue::Boolean(v1 < v2)
 });
 
-/// `$ty::from_str(value)`, falling back to the statement policy's lenient numeric conversion
-/// (leading numeric part, with a warning) when the string is malformed.
-macro_rules! utf8_to_number {
-    ($value:expr, $ty:ty, $target:expr) => {
-        utf8_to_number!($value, $ty, $target, <$ty>::from_str)
-    };
-    ($value:expr, $ty:ty, $target:expr, $parse:expr) => {
-        match $parse(&$value) {
-            Ok(v) => v,
-            Err(err) => match crate::diagnostics::numeric_prefix(&$value, $target) {
-                Some((number, warn)) => {
-                    let v: $ty = $parse(&number).map_err(|_| err)?;
-                    if warn {
-                        crate::diagnostics::push(crate::diagnostics::Diagnostic::truncated_number(
-                            &$value, $target,
-                        ));
-                    }
-                    v
-                }
-                None => return Err(err.into()),
-            },
-        }
-    };
-}
-
 crate::define_cast_evaluator!(utf8_to_boolean_cast_eval, DataValue::Utf8 { value, .. } => {
-        Ok(DataValue::Boolean(parse_bool_str(&value)?))
+        Ok(DataValue::Boolean(bool::from_str(&value)?))
     }
 );
 crate::define_cast_evaluator!(utf8_to_tinyint_cast_eval, DataValue::Utf8 { value, .. } => {
-    Ok(DataValue::Int8(utf8_to_number!(value, i8, crate::diagnostics::NumericTarget::Integer)))
+    Ok(DataValue::Int8(i8::from_str(&value)?))
 });
 crate::define_cast_evaluator!(utf8_to_utinyint_cast_eval, DataValue::Utf8 { value, .. } => {
-    Ok(DataValue::UInt8(utf8_to_number!(value, u8, crate::diagnostics::NumericTarget::Integer)))
+    Ok(DataValue::UInt8(u8::from_str(&value)?))
 });
 crate::define_cast_evaluator!(utf8_to_smallint_cast_eval, DataValue::Utf8 { value, .. } => {
-    Ok(DataValue::Int16(utf8_to_number!(value, i16, crate::diagnostics::NumericTarget::Integer)))
+    Ok(DataValue::Int16(i16::from_str(&value)?))
 });
 crate::define_cast_evaluator!(utf8_to_usmallint_cast_eval, DataValue::Utf8 { value, .. } => {
-    Ok(DataValue::UInt16(utf8_to_number!(value, u16, crate::diagnostics::NumericTarget::Integer)))
+    Ok(DataValue::UInt16(u16::from_str(&value)?))
 });
 crate::define_cast_evaluator!(utf8_to_integer_cast_eval, DataValue::Utf8 { value, .. } => {
-    Ok(DataValue::Int32(utf8_to_number!(value, i32, crate::diagnostics::NumericTarget::Integer)))
+    Ok(DataValue::Int32(i32::from_str(&value)?))
 });
 crate::define_cast_evaluator!(utf8_to_uinteger_cast_eval, DataValue::Utf8 { value, .. } => {
-    Ok(DataValue::UInt32(utf8_to_number!(value, u32, crate::diagnostics::NumericTarget::Integer)))
+    Ok(DataValue::UInt32(u32::from_str(&value)?))
 });
 crate::define_cast_evaluator!(utf8_to_bigint_cast_eval, DataValue::Utf8 { value, .. } => {
-    Ok(DataValue::Int64(utf8_to_number!(value, i64, crate::diagnostics::NumericTarget::Integer)))
+    Ok(DataValue::Int64(i64::from_str(&value)?))
 });
 crate::define_cast_evaluator!(utf8_to_ubigint_cast_eval, DataValue::Utf8 { value, .. } => {
-    Ok(DataValue::UInt64(utf8_to_number!(value, u64, crate::diagnostics::NumericTarget::Integer)))
+    Ok(DataValue::UInt64(u64::from_str(&value)?))
 });
 crate::define_cast_evaluator!(utf8_to_float_cast_eval, DataValue::Utf8 { value, .. } => {
-    Ok(DataValue::Float32(OrderedFloat(utf8_to_number!(value, f32, crate::diagnostics::NumericTarget::Double))))
+    Ok(DataValue::Float32(OrderedFloat(f32::from_str(&value)?)))
 });
 crate::define_cast_evaluator!(utf8_to_double_cast_eval, DataValue::Utf8 { value, .. } => {
-    Ok(DataValue::Float64(OrderedFloat(utf8_to_number!(value, f64, crate::diagnostics::NumericTarget::Double))))
+    Ok(DataValue::Float64(OrderedFloat(f64::from_str(&value)?)))
 });
 crate::define_cast_evaluator!(
     utf8_to_char_cast_eval {
@@ -243,34 +204,24 @@ mod chrono_cast {
 
 #[cfg(feature = "time")]
 pub use chrono_cast::*;
-/// DECIMAL text, plain or in scientific notation ("12e-3").
 #[cfg(feature = "decimal")]
-fn decimal_from_text(s: &str) -> Result<Decimal, rust_decimal::Error> {
-    Decimal::from_str(s).or_else(|err| {
-        if s.contains(['e', 'E']) {
-            Decimal::from_scientific(s)
-        } else {
-            Err(err)
-        }
-    })
-}
-#[cfg(feature = "decimal")]
-crate::define_cast_evaluator!(utf8_to_decimal_cast_eval, DataValue::Utf8 { value, .. } => {
-    Ok(DataValue::Decimal(utf8_to_number!(
-        value,
-        Decimal,
-        crate::diagnostics::NumericTarget::Decimal,
-        decimal_from_text
-    )))
-});
+crate::define_cast_evaluator!(
+    utf8_to_decimal_cast_eval { scale: Option<u8> },
+    DataValue::Utf8 { value, .. } => |this| {
+        let mut decimal = Decimal::from_str(&value)?;
+        DataValue::decimal_round_f(&this.scale, &mut decimal);
+
+        Ok(DataValue::Decimal(decimal))
+    }
+);
 utf8_binary!(utf8_lt_eq_binary_eval, |v1: &Utf8Str, v2: &Utf8Str| {
-    DataValue::Boolean(text_cmp(v1, v2).is_le())
+    DataValue::Boolean(v1 <= v2)
 });
 utf8_binary!(utf8_eq_binary_eval, |v1: &Utf8Str, v2: &Utf8Str| {
-    DataValue::Boolean(text_eq(v1, v2))
+    DataValue::Boolean(v1 == v2)
 });
 utf8_binary!(utf8_not_eq_binary_eval, |v1: &Utf8Str, v2: &Utf8Str| {
-    DataValue::Boolean(!text_eq(v1, v2))
+    DataValue::Boolean(v1 != v2)
 });
 pub fn utf8_string_concat_binary_eval(
     left: DataValue,
@@ -289,41 +240,38 @@ pub fn utf8_string_concat_binary_eval(
         _ => unsafe { hint::unreachable_unchecked() },
     })
 }
-macro_rules! utf8_like_eval {
-    ($name:ident, $negated:expr, $fold:expr) => {
-        pub fn $name(
-            escape_char: Option<char>,
-            left: &DataValue,
-            right: &DataValue,
-        ) -> Result<DataValue, DatabaseError> {
-            Ok(match (left, right) {
-                (DataValue::Utf8 { value, .. }, DataValue::Utf8 { value: pattern, .. }) => {
-                    DataValue::Boolean(string_like(value, pattern, escape_char, $fold) != $negated)
-                }
-                (DataValue::Utf8 { .. }, DataValue::Null)
-                | (DataValue::Null, DataValue::Utf8 { .. })
-                | (DataValue::Null, DataValue::Null) => DataValue::Null,
-                _ => unsafe { hint::unreachable_unchecked() },
-            })
+pub fn utf8_like_binary_eval(
+    escape_char: Option<char>,
+    left: &DataValue,
+    right: &DataValue,
+) -> Result<DataValue, DatabaseError> {
+    Ok(match (left, right) {
+        (DataValue::Utf8 { value, .. }, DataValue::Utf8 { value: pattern, .. }) => {
+            DataValue::Boolean(string_like(value, pattern, escape_char))
         }
-    };
+        (DataValue::Utf8 { .. }, DataValue::Null)
+        | (DataValue::Null, DataValue::Utf8 { .. })
+        | (DataValue::Null, DataValue::Null) => DataValue::Null,
+        _ => unsafe { hint::unreachable_unchecked() },
+    })
 }
-utf8_like_eval!(utf8_like_binary_eval, false, false);
-utf8_like_eval!(utf8_not_like_binary_eval, true, false);
-utf8_like_eval!(utf8_ilike_binary_eval, false, true);
-utf8_like_eval!(utf8_not_ilike_binary_eval, true, true);
-
-/// Simple one-to-one lower-case folding (characters whose lower case is several characters are
-/// compared as they are).
-fn fold_like_char(ch: char) -> char {
-    let mut lower = ch.to_lowercase();
-    match (lower.next(), lower.next()) {
-        (Some(single), None) => single,
-        _ => ch,
-    }
+pub fn utf8_not_like_binary_eval(
+    escape_char: Option<char>,
+    left: &DataValue,
+    right: &DataValue,
+) -> Result<DataValue, DatabaseError> {
+    Ok(match (left, right) {
+        (DataValue::Utf8 { value, .. }, DataValue::Utf8 { value: pattern, .. }) => {
+            DataValue::Boolean(!string_like(value, pattern, escape_char))
+        }
+        (DataValue::Utf8 { .. }, DataValue::Null)
+        | (DataValue::Null, DataValue::Utf8 { .. })
+        | (DataValue::Null, DataValue::Null) => DataValue::Null,
+        _ => unsafe { hint::unreachable_unchecked() },
+    })
 }
 
-fn string_like(value: &str, pattern: &str, escape_char: Option<char>, fold: bool) -> bool {
+fn string_like(value: &str, pattern: &str, escape_char: Option<char>) -> bool {
     let mut value_idx = 0;
     let mut pattern_idx = 0;
     let mut last_many = None;
@@ -332,9 +280,7 @@ fn string_like(value: &str, pattern: &str, escape_char: Option<char>, fold: bool
         match next_like_pattern_token(pattern, pattern_idx, escape_char) {
             Some((LikePatternToken::Literal(pattern_ch), next_pattern_idx)) => {
                 if let Some((value_ch, next_value_idx)) = next_char_at(value, value_idx) {
-                    if value_ch == pattern_ch
-                        || (fold && fold_like_char(value_ch) == fold_like_char(pattern_ch))
-                    {
+                    if value_ch == pattern_ch {
                         value_idx = next_value_idx;
                         pattern_idx = next_pattern_idx;
                         continue;
@@ -571,42 +517,11 @@ mod test {
 
         for (value, pattern, escape_char, expected) in cases {
             assert_eq!(
-                string_like(value, pattern, escape_char, false),
+                string_like(value, pattern, escape_char),
                 expected,
                 "value={value:?}, pattern={pattern:?}, escape_char={escape_char:?}"
             );
         }
-    }
-
-    #[test]
-    fn test_string_ilike_folds_case() {
-        let cases = [
-            ("ABC", "abc", None, true),
-            ("abc", "A%", None, true),
-            ("фЫва", "%ФЫВ%", None, true),
-            ("Hello", "h_LLO", None, true),
-            ("A_b", "a\\_B", Some('\\'), true),
-            ("AxB", "a\\_b", Some('\\'), false),
-            ("abc", "abd", None, false),
-        ];
-        for (value, pattern, escape_char, expected) in cases {
-            assert_eq!(
-                string_like(value, pattern, escape_char, true),
-                expected,
-                "value={value:?}, pattern={pattern:?}"
-            );
-            if expected {
-                assert!(!string_like(value, pattern, escape_char, false) || value == pattern);
-            }
-        }
-        assert_eq!(
-            utf8_ilike_binary_eval(None, &utf8("ABC"), &utf8("a%")).unwrap(),
-            DataValue::Boolean(true)
-        );
-        assert_eq!(
-            utf8_not_ilike_binary_eval(None, &utf8("ABC"), &utf8("a%")).unwrap(),
-            DataValue::Boolean(false)
-        );
     }
 
     #[test]
@@ -615,109 +530,6 @@ mod test {
             utf8_to_boolean_cast_eval(utf8("true")).unwrap(),
             DataValue::Boolean(true)
         );
-        assert_eq!(
-            utf8_to_boolean_cast_eval(utf8("TRUE")).unwrap(),
-            DataValue::Boolean(true)
-        );
-        assert_eq!(
-            utf8_to_boolean_cast_eval(utf8("True")).unwrap(),
-            DataValue::Boolean(true)
-        );
-        assert_eq!(
-            utf8_to_boolean_cast_eval(utf8(" true ")).unwrap(),
-            DataValue::Boolean(true)
-        );
-        assert_eq!(
-            utf8_to_boolean_cast_eval(utf8("t")).unwrap(),
-            DataValue::Boolean(true)
-        );
-        assert_eq!(
-            utf8_to_boolean_cast_eval(utf8("T")).unwrap(),
-            DataValue::Boolean(true)
-        );
-        assert_eq!(
-            utf8_to_boolean_cast_eval(utf8("yes")).unwrap(),
-            DataValue::Boolean(true)
-        );
-        assert_eq!(
-            utf8_to_boolean_cast_eval(utf8("YES")).unwrap(),
-            DataValue::Boolean(true)
-        );
-        assert_eq!(
-            utf8_to_boolean_cast_eval(utf8("y")).unwrap(),
-            DataValue::Boolean(true)
-        );
-        assert_eq!(
-            utf8_to_boolean_cast_eval(utf8("Y")).unwrap(),
-            DataValue::Boolean(true)
-        );
-        assert_eq!(
-            utf8_to_boolean_cast_eval(utf8("on")).unwrap(),
-            DataValue::Boolean(true)
-        );
-        assert_eq!(
-            utf8_to_boolean_cast_eval(utf8("ON")).unwrap(),
-            DataValue::Boolean(true)
-        );
-        assert_eq!(
-            utf8_to_boolean_cast_eval(utf8("1")).unwrap(),
-            DataValue::Boolean(true)
-        );
-        assert_eq!(
-            utf8_to_boolean_cast_eval(utf8("false")).unwrap(),
-            DataValue::Boolean(false)
-        );
-        assert_eq!(
-            utf8_to_boolean_cast_eval(utf8("FALSE")).unwrap(),
-            DataValue::Boolean(false)
-        );
-        assert_eq!(
-            utf8_to_boolean_cast_eval(utf8("False")).unwrap(),
-            DataValue::Boolean(false)
-        );
-        assert_eq!(
-            utf8_to_boolean_cast_eval(utf8(" false ")).unwrap(),
-            DataValue::Boolean(false)
-        );
-        assert_eq!(
-            utf8_to_boolean_cast_eval(utf8("f")).unwrap(),
-            DataValue::Boolean(false)
-        );
-        assert_eq!(
-            utf8_to_boolean_cast_eval(utf8("F")).unwrap(),
-            DataValue::Boolean(false)
-        );
-        assert_eq!(
-            utf8_to_boolean_cast_eval(utf8("no")).unwrap(),
-            DataValue::Boolean(false)
-        );
-        assert_eq!(
-            utf8_to_boolean_cast_eval(utf8("NO")).unwrap(),
-            DataValue::Boolean(false)
-        );
-        assert_eq!(
-            utf8_to_boolean_cast_eval(utf8("n")).unwrap(),
-            DataValue::Boolean(false)
-        );
-        assert_eq!(
-            utf8_to_boolean_cast_eval(utf8("N")).unwrap(),
-            DataValue::Boolean(false)
-        );
-        assert_eq!(
-            utf8_to_boolean_cast_eval(utf8("off")).unwrap(),
-            DataValue::Boolean(false)
-        );
-        assert_eq!(
-            utf8_to_boolean_cast_eval(utf8("OFF")).unwrap(),
-            DataValue::Boolean(false)
-        );
-        assert_eq!(
-            utf8_to_boolean_cast_eval(utf8("0")).unwrap(),
-            DataValue::Boolean(false)
-        );
-        assert!(utf8_to_boolean_cast_eval(utf8("invalid")).is_err());
-        assert!(utf8_to_boolean_cast_eval(utf8("2")).is_err());
-        assert!(utf8_to_boolean_cast_eval(utf8("")).is_err());
         assert_eq!(
             utf8_to_tinyint_cast_eval(utf8("1")).unwrap(),
             DataValue::Int8(1)
@@ -895,8 +707,24 @@ mod test {
             )
         );
         assert_eq!(
-            utf8_to_decimal_cast_eval(utf8("12.34")).unwrap(),
+            utf8_to_decimal_cast_eval(None, utf8("12.34")).unwrap(),
             DataValue::Decimal(Decimal::from_str("12.34").unwrap())
+        );
+        assert_eq!(
+            utf8_to_decimal_cast_eval(Some(2), utf8("1.235")).unwrap(),
+            DataValue::Decimal(Decimal::from_str("1.24").unwrap())
+        );
+        assert_eq!(
+            utf8_to_decimal_cast_eval(Some(2), utf8("-1.235")).unwrap(),
+            DataValue::Decimal(Decimal::from_str("-1.24").unwrap())
+        );
+        assert_eq!(
+            utf8_to_decimal_cast_eval(Some(0), utf8("2.5")).unwrap(),
+            DataValue::Decimal(Decimal::from_str("3").unwrap())
+        );
+        assert_eq!(
+            utf8_to_decimal_cast_eval(Some(2), DataValue::Null).unwrap(),
+            DataValue::Null
         );
 
         assert_panics(|| {

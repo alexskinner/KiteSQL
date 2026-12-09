@@ -41,8 +41,7 @@ mod drop_table;
 mod drop_view;
 mod explain;
 pub mod expr;
-pub(crate) mod insert;
-#[cfg(feature = "parser")]
+mod insert;
 mod parser;
 mod select;
 mod show_table;
@@ -52,8 +51,7 @@ mod update;
 mod window;
 
 pub use crate::planner::operator::CommandType;
-#[cfg(feature = "parser")]
-pub use parser::{command_type, Statement};
+pub use parser::command_type;
 #[cfg(feature = "orm")]
 pub use select::{BindPlanFrom, BindPlanSelectList};
 #[cfg(feature = "orm")]
@@ -63,12 +61,13 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::catalog::view::View;
 use crate::catalog::{ColumnRef, TableCatalog, TableId, TableName};
-
+use crate::db::{AggFunctions, ScalaFunctions, TableFunctions};
 use crate::errors::DatabaseError;
 use crate::expression::{ScalarExpression, TypeCast};
 use crate::planner::operator::join::JoinType;
 use crate::planner::operator::mark_apply::MarkApplyQuantifier;
-use crate::planner::operator::Operator;
+use crate::planner::operator::table_scan::TableScanOperator;
+use crate::planner::operator::visitor::OperatorVisitor;
 use crate::planner::{ExprRef, LogicalPlan, PlanArena, PlanRef, ScalarQueryRef};
 use crate::storage::{NameMapping, StorageTransaction, TableCache, ViewCache};
 use crate::types::tuple::Schema;
@@ -133,10 +132,6 @@ pub struct BoundSource<'a> {
     pub(crate) source: Source<'a>,
     // The first source with this visible name owns qualified name resolution.
     qualified_visible: bool,
-    // The primary-key columns of a stored table bound directly as this source, with or without
-    // an alias; empty for every other source. Grouping by all of them makes every column of the
-    // source functionally dependent on the GROUP BY list (SQL:2003).
-    pub(crate) primary_key: Vec<ColumnRef>,
 }
 
 // Sorted by (name, visible source name, source index, position). A source entry
@@ -263,19 +258,14 @@ pub(crate) struct BoundScalarQuery {
     param_bindings: Vec<(ScalarQueryRef, ExprRef)>,
 }
 
-pub struct OdkuContext {
-    pub original_columns: Vec<ColumnRef>,
-    pub excluded_columns: Vec<ColumnRef>,
-    pub row_alias: Option<String>,
-}
-
 pub struct BinderContext<'a, T: StorageTransaction> {
-    pub(crate) function_registry: &'a crate::function::registry::FunctionRegistry,
+    pub(crate) scala_functions: &'a ScalaFunctions,
+    pub(crate) table_functions: &'a TableFunctions,
+    pub(crate) aggregate_functions: &'a AggFunctions,
     pub(crate) names: &'a NameMapping,
     pub(crate) table_cache: &'a TableCache,
     pub(crate) view_cache: &'a ViewCache,
     pub(crate) transaction: &'a T,
-    #[cfg(feature = "parser")]
     pub(crate) dialect: &'a dyn crate::dialect::SqlDialect,
     // Tips: retain binding order so wildcard expansion and position derivation
     // follow FROM/JOIN order directly.
@@ -285,14 +275,11 @@ pub struct BinderContext<'a, T: StorageTransaction> {
     // and do not share the current FROM namespace.
     source_scope_start: usize,
     ctes: Vec<CteBinding>,
-    odku_context: Option<OdkuContext>,
     pub(crate) cte_depth: usize,
     // alias
     expr_aliases: BTreeMap<(Option<String>, String), ExprRef>,
     // agg
     group_by_exprs: Vec<ExprRef>,
-    // Columns of sources whose whole primary key is grouped by the current query.
-    functional_columns: Vec<ColumnRef>,
     pub(crate) agg_calls: Vec<ExprRef>,
     // join
     using: HashMap<String, UsingColumn>,
@@ -341,21 +328,25 @@ impl Source<'_> {
 }
 
 impl<'a, T: StorageTransaction> BinderContext<'a, T> {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         names: &'a NameMapping,
         table_cache: &'a TableCache,
         view_cache: &'a ViewCache,
         transaction: &'a T,
-        function_registry: &'a crate::function::registry::FunctionRegistry,
-        #[cfg(feature = "parser")] dialect: &'a dyn crate::dialect::SqlDialect,
+        scala_functions: &'a ScalaFunctions,
+        table_functions: &'a TableFunctions,
+        aggregate_functions: &'a AggFunctions,
+        dialect: &'a dyn crate::dialect::SqlDialect,
     ) -> Self {
         BinderContext {
-            function_registry,
+            scala_functions,
+            table_functions,
+            aggregate_functions,
             names,
             table_cache,
             view_cache,
             transaction,
-            #[cfg(feature = "parser")]
             dialect,
             bind_table: Default::default(),
             name_bindings: Vec::new(),
@@ -364,9 +355,7 @@ impl<'a, T: StorageTransaction> BinderContext<'a, T> {
             cte_depth: 0,
             expr_aliases: Default::default(),
             group_by_exprs: vec![],
-            functional_columns: Vec::new(),
             agg_calls: Default::default(),
-            odku_context: None,
             using: Default::default(),
             bind_step: QueryBindStep::From,
             sub_queries: Default::default(),
@@ -384,12 +373,13 @@ impl<'a, T: StorageTransaction> BinderContext<'a, T> {
     /// same local sources and aliases while keeping their mutations isolated.
     pub(crate) fn fork(&self) -> Self {
         BinderContext {
-            function_registry: self.function_registry,
+            scala_functions: self.scala_functions,
+            table_functions: self.table_functions,
+            aggregate_functions: self.aggregate_functions,
             names: self.names,
             table_cache: self.table_cache,
             view_cache: self.view_cache,
             transaction: self.transaction,
-            #[cfg(feature = "parser")]
             dialect: self.dialect,
             bind_table: self.bind_table.clone(),
             name_bindings: self.name_bindings.clone(),
@@ -398,9 +388,7 @@ impl<'a, T: StorageTransaction> BinderContext<'a, T> {
             cte_depth: self.cte_depth,
             expr_aliases: self.expr_aliases.clone(),
             group_by_exprs: self.group_by_exprs.clone(),
-            functional_columns: self.functional_columns.clone(),
             agg_calls: self.agg_calls.clone(),
-            odku_context: None,
             using: self.using.clone(),
             bind_step: self.bind_step,
             sub_queries: Default::default(),
@@ -422,8 +410,9 @@ impl<'a, T: StorageTransaction> BinderContext<'a, T> {
             self.table_cache,
             self.view_cache,
             self.transaction,
-            self.function_registry,
-            #[cfg(feature = "parser")]
+            self.scala_functions,
+            self.table_functions,
+            self.aggregate_functions,
             self.dialect,
         );
         context.ctes = self.ctes.clone();
@@ -491,46 +480,9 @@ impl<'a, T: StorageTransaction> BinderContext<'a, T> {
         self.has_join_outer_ref
     }
 
-    pub fn set_odku_context(&mut self, context: Option<OdkuContext>) {
-        self.odku_context = context;
-    }
-
-    pub fn odku_context(&self) -> Option<&OdkuContext> {
-        self.odku_context.as_ref()
-    }
-
     pub fn table(&self, table_name: &str) -> Result<Option<&'a TableCatalog>, DatabaseError> {
-        let table = self
-            .transaction
-            .table(self.names, self.table_cache, table_name)?;
-        if let Some(table) = table {
-            Self::check_text_collation(table)?;
-        }
-        Ok(table)
-    }
-
-    /// A table keeps the text collation it was created under: a table created byte-wise keeps
-    /// byte-wise keys under a collation, and a table created under a collation needs it.
-    fn check_text_collation(table: &TableCatalog) -> Result<(), DatabaseError> {
-        use crate::types::collation;
-        match (collation::active(), table.text_collation()) {
-            (Some(active), Some(meta)) if *meta.name == *active.name() => {
-                if !meta.folds_keys() {
-                    collation::mark_raw_keys(table.id());
-                }
-                Ok(())
-            }
-            (Some(_), None) => {
-                collation::mark_raw_keys(table.id());
-                Ok(())
-            }
-            (None, None) => Ok(()),
-            (_, Some(meta)) => Err(DatabaseError::InvalidValue(format!(
-                "table `{}` was created under text collation `{}`, which this dialect does not use",
-                table.name(),
-                meta.name
-            ))),
-        }
+        self.transaction
+            .table(self.names, self.table_cache, table_name)
     }
 
     pub(crate) fn table_id(&self, table_name: &str) -> Result<TableId, DatabaseError> {
@@ -544,7 +496,9 @@ impl<'a, T: StorageTransaction> BinderContext<'a, T> {
             self.names,
             self.table_cache,
             self.view_cache,
-            self.function_registry,
+            self.scala_functions,
+            self.table_functions,
+            self.aggregate_functions,
             view_name,
         )
     }
@@ -585,23 +539,10 @@ impl<'a, T: StorageTransaction> BinderContext<'a, T> {
         let Some(view) = self.view(table_name)? else {
             return Ok(None);
         };
-        // A view keeps the plan it was bound to. Once a table that plan scans is dropped (or
-        // dropped and recreated), its columns no longer resolve, so the view cannot be read.
-        if !Self::scanned_tables_exist(&view.plan, self.table_cache) {
-            return Err(DatabaseError::TableNotFound);
-        }
+        // A view keeps the plan it was bound to; once a table it scans is dropped, the view
+        // cannot be read.
+        ScannedTablesExist(self.table_cache).visit_plan(&view.plan)?;
         Ok(Some(Source::View(view)))
-    }
-
-    fn scanned_tables_exist(plan: &LogicalPlan, tables: &TableCache) -> bool {
-        if let Operator::TableScan(op) = &plan.operator {
-            if !tables.contains_key(&op.table_id) {
-                return false;
-            }
-        }
-        plan.childrens
-            .iter()
-            .all(|child| Self::scanned_tables_exist(child, tables))
     }
 
     /// Rejects a FROM source whose visible name is already bound in the current
@@ -637,20 +578,6 @@ impl<'a, T: StorageTransaction> BinderContext<'a, T> {
         source: Source<'a>,
         arena: &PlanArena,
     ) {
-        self.add_keyed_bound_source(table_name, alias, join_type, source, Vec::new(), arena);
-    }
-
-    /// Like [`Self::add_bound_source`], recording the primary-key columns of a stored table
-    /// bound directly as the source.
-    pub(crate) fn add_keyed_bound_source(
-        &mut self,
-        table_name: Cow<'a, str>,
-        alias: Option<TableName>,
-        join_type: Option<JoinType>,
-        source: Source<'a>,
-        primary_key: Vec<ColumnRef>,
-        arena: &PlanArena,
-    ) {
         if self
             .bound_source(&table_name, alias.as_ref(), join_type)
             .is_some()
@@ -672,7 +599,6 @@ impl<'a, T: StorageTransaction> BinderContext<'a, T> {
             join_type,
             source,
             qualified_visible,
-            primary_key,
         });
         self.name_bindings
             .reserve(self.bind_table[index].source.schema_len() + 1);
@@ -812,26 +738,23 @@ impl<'a, T: StorageTransaction> BinderContext<'a, T> {
         Ok(())
     }
 
-    /// NULL placement for a sort key without `NULLS FIRST`/`NULLS LAST`
-    /// (see `SqlDialect::nulls_first`).
-    pub(crate) fn default_nulls_first(&self, asc: bool) -> bool {
-        #[cfg(feature = "parser")]
-        {
-            self.dialect.nulls_first(asc)
-        }
-        #[cfg(not(feature = "parser"))]
-        {
-            let _ = asc;
-            false
-        }
-    }
-
     pub fn add_alias(&mut self, alias_table: Option<String>, alias_column: String, expr: ExprRef) {
         self.expr_aliases.insert((alias_table, alias_column), expr);
     }
 
     pub fn has_agg_call(&self, expr: &ExprRef) -> bool {
         self.group_by_exprs.contains(expr)
+    }
+}
+
+struct ScannedTablesExist<'a>(&'a TableCache);
+
+impl OperatorVisitor<'_> for ScannedTablesExist<'_> {
+    fn visit_table_scan(&mut self, op: &TableScanOperator) -> Result<(), DatabaseError> {
+        if !self.0.contains_key(&op.table_id) {
+            return Err(DatabaseError::TableNotFound);
+        }
+        Ok(())
     }
 }
 
@@ -842,9 +765,6 @@ pub struct Binder<'a, 'parent, T: StorageTransaction, A: AsRef<[(usize, LogicalT
     pub(crate) force_nested_loop: bool,
     with_pk: Option<TableId>,
     pub(crate) parent: Option<&'parent BinderContext<'a, T>>,
-    /// Set only while binding the outermost call of a FROM-clause table function. A table
-    /// function anywhere else (e.g. an argument of another call) has no scalar type, so
-    /// [`Binder::bind_function_call`] only resolves one while this is set.
     pub(crate) table_function_source: bool,
 }
 
@@ -887,12 +807,11 @@ impl<'a, 'parent, T: StorageTransaction, A: AsRef<[(usize, LogicalType)]>>
         for bound_source in context.bind_table {
             self.context
                 .ensure_unique_source_name(bound_source.visible_name())?;
-            self.context.add_keyed_bound_source(
+            self.context.add_bound_source(
                 bound_source.table_name,
                 bound_source.alias,
                 bound_source.join_type,
                 bound_source.source,
-                bound_source.primary_key,
                 arena,
             );
         }
@@ -939,25 +858,27 @@ pub mod test {
             sql: T,
             plan_arena: &mut PlanArena,
         ) -> Result<LogicalPlan, DatabaseError> {
-            let function_registry = crate::function::registry::FunctionRegistry::new();
+            let scala_functions = Default::default();
+            let table_functions = Default::default();
+            let aggregate_functions = Default::default();
             let transaction = self.storage.transaction()?;
             let arena = self.table_arena.borrow();
-            #[cfg(feature = "parser")]
-            let generic_dialect = crate::dialect::GenericSqlDialect::new();
+            let dialect = crate::dialect::GenericSqlDialect::new();
             let mut binder = Binder::new(
                 BinderContext::new(
                     &arena.names,
                     &arena.tables,
                     &arena.views,
                     &transaction,
-                    &function_registry,
-                    #[cfg(feature = "parser")]
-                    &generic_dialect,
+                    &scala_functions,
+                    &table_functions,
+                    &aggregate_functions,
+                    &dialect,
                 ),
                 &[],
                 None,
             );
-            let stmt = crate::parser::parse_sql(sql)?;
+            let stmt = crate::parser::generic::parse_sql(sql)?;
             let stmt = stmt.into_iter().next().unwrap();
 
             binder.bind(&stmt, plan_arena)
@@ -1008,10 +929,8 @@ pub mod test {
                         ColumnDesc::new(Integer, None, true, None)?,
                     ),
                 ],
+                &[],
                 false,
-                Vec::new(),
-                Vec::new(),
-                std::collections::BTreeMap::new(),
             )
             .await?
         {
@@ -1037,10 +956,8 @@ pub mod test {
                         ColumnDesc::new(Integer, None, false, None)?,
                     ),
                 ],
+                &[],
                 false,
-                Vec::new(),
-                Vec::new(),
-                std::collections::BTreeMap::new(),
             )
             .await?
         {
@@ -1062,17 +979,19 @@ pub mod test {
         let arena = state.table_arena.borrow();
         let plan_arena = PlanArena::new(&state.table_arena);
         let transaction = state.storage.transaction()?;
-        let function_registry = crate::function::registry::FunctionRegistry::new();
-        #[cfg(feature = "parser")]
-        let generic_dialect = crate::dialect::GenericSqlDialect::new();
+        let scala_functions = Default::default();
+        let table_functions = Default::default();
+        let aggregate_functions = Default::default();
+        let dialect = crate::dialect::GenericSqlDialect::new();
         let mut context = BinderContext::new(
             &arena.names,
             &arena.tables,
             &arena.views,
             &transaction,
-            &function_registry,
-            #[cfg(feature = "parser")]
-            &generic_dialect,
+            &scala_functions,
+            &table_functions,
+            &aggregate_functions,
+            &dialect,
         );
         let c1 = state.table.get_column_by_name("c1").unwrap();
         let c2 = state.table.get_column_by_name("c2").unwrap();

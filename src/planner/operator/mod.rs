@@ -1159,7 +1159,7 @@ mod tests {
     use crate::planner::test::PlanArenaTestExt;
     use crate::planner::ExprRef;
     use crate::planner::{Childrens, LogicalPlan, TableArenaCell};
-    use crate::types::index::{IndexInfo, IndexMeta, IndexMetaRef, IndexType};
+    use crate::types::index::{IndexInfo, IndexMeta, IndexMetaRef, IndexType, IndexValType};
     use crate::types::value::DataValue;
     use crate::types::LogicalType;
 
@@ -1348,7 +1348,7 @@ mod tests {
             column_ids: vec![1],
             table_id: 0,
             pk_ty: LogicalType::Integer,
-            value_ty: LogicalType::Integer,
+            value_ty: vec![LogicalType::Integer.into()],
             name: "idx_users_id".to_string(),
             ty: IndexType::Normal,
         });
@@ -1453,7 +1453,6 @@ mod tests {
         let update = Operator::Update(UpdateOperator {
             table: crate::catalog::table::DmlTable::default(),
             value_exprs: vec![(1, column_expr(a, 0, &mut arena))],
-            target_table_offset: 0,
         });
         assert_eq!(referenced_columns(&update, &mut arena)?, vec![a]);
 
@@ -1470,7 +1469,6 @@ mod tests {
                     Some(arena.alloc_expression(ScalarExpression::from(1_i32))),
                 )?,
             ),
-            display_type: None,
         });
         assert!(referenced_columns(&add_column, &mut arena)?.is_empty());
 
@@ -1479,8 +1477,6 @@ mod tests {
             old_column_name: "old".to_string(),
             new_column_name: "new".to_string(),
             data_type: LogicalType::Integer,
-            display_type_change:
-                crate::planner::operator::alter_table::change_column::DisplayTypeChange::Keep,
             default_change: DefaultChange::Set(column_expr(b, 1, &mut arena)),
             not_null_change: NotNullChange::NoChange,
         });
@@ -1498,12 +1494,8 @@ mod tests {
                     Some(arena.alloc_expression(ScalarExpression::from(2_i32))),
                 )?,
             )],
+            composite_unique_keys: Vec::new(),
             if_not_exists: false,
-            unique_constraints: Vec::new(),
-            index_constraints: Vec::new(),
-            display_types: std::collections::BTreeMap::new(),
-            identity: None,
-            binary_text_columns: Vec::new(),
         });
         assert!(referenced_columns(&create_table, &mut arena)?.is_empty());
 
@@ -1680,12 +1672,8 @@ mod tests {
                 Operator::CreateTable(CreateTableOperator {
                     table_name: "users".into(),
                     columns: vec![column_catalog("id"), column_catalog("name")],
+                    composite_unique_keys: Vec::new(),
                     if_not_exists: true,
-                    unique_constraints: Vec::new(),
-                    index_constraints: Vec::new(),
-                    display_types: std::collections::BTreeMap::new(),
-                    identity: None,
-                    binary_text_columns: Vec::new(),
                 }),
                 "Create users -> [id, name], If Not Exists: true",
             ),
@@ -1693,11 +1681,18 @@ mod tests {
                 Operator::CreateIndex(CreateIndexOperator {
                     table_id: 0,
                     columns: vec![id, name],
+                    index_val_ty: vec![
+                        LogicalType::Integer.into(),
+                        IndexValType {
+                            ty: LogicalType::Varbinary(None),
+                            prefix_len: Some(2),
+                        },
+                    ],
                     index_name: "idx_users_name".to_string(),
                     if_not_exists: false,
-                    ty: IndexType::Normal,
+                    ty: IndexType::Composite,
                 }),
-                "Create Index On users -> [id, name], If Not Exists: false",
+                "Create Index On users -> [id, name(2)], If Not Exists: false",
             ),
             (
                 Operator::CreateView(CreateViewOperator {
@@ -1708,14 +1703,14 @@ mod tests {
             ),
             (
                 Operator::DropTable(DropTableOperator {
-                    table_names: vec!["users".into()],
+                    table_name: "users".into(),
                     if_exists: true,
                 }),
                 "Drop Table users, If Exists: true",
             ),
             (
                 Operator::DropView(DropViewOperator {
-                    view_names: vec!["active_users".into()],
+                    view_name: "active_users".into(),
                     if_exists: false,
                 }),
                 "Drop View active_users, If Exists: false",
@@ -1733,7 +1728,6 @@ mod tests {
                     table_id: 0,
                     if_not_exists: true,
                     column: column_catalog("age"),
-                    display_type: None,
                 }),
                 "Add age -> users, If Not Exists: true",
             ),
@@ -1743,7 +1737,6 @@ mod tests {
                     old_column_name: "age".to_string(),
                     new_column_name: "age_years".to_string(),
                     data_type: LogicalType::Integer,
-                    display_type_change: crate::planner::operator::alter_table::change_column::DisplayTypeChange::Keep,
                     default_change: DefaultChange::Drop,
                     not_null_change: NotNullChange::Set,
                 }),
@@ -1770,7 +1763,7 @@ mod tests {
             column_ids: vec![1],
             table_id: 0,
             pk_ty: LogicalType::Integer,
-            value_ty: LogicalType::Integer,
+            value_ty: vec![LogicalType::Integer.into()],
             name: "idx_users_id".to_string(),
             ty: IndexType::Normal,
         });
@@ -1780,9 +1773,6 @@ mod tests {
                 Operator::Insert(InsertOperator {
                     table: crate::catalog::table::DmlTable::default(),
                     is_overwrite: true,
-                    on_duplicate_key_update: None,
-                    identity: None,
-                    upsert_update_count: 0,
                 }),
                 "Insert users, Is Overwrite: true",
             ),
@@ -1793,7 +1783,6 @@ mod tests {
                         ..Default::default()
                     },
                     value_exprs: vec![(0, arena.alloc_expression(ScalarExpression::from(7_i32)))],
-                    target_table_offset: 0,
                 }),
                 "Update users set id -> 7",
             ),

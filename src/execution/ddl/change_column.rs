@@ -58,7 +58,6 @@ impl<'a, T: StorageTransaction + 'a> ExecutorNode<'a, T> for ChangeColumn<'a> {
             old_column_name,
             new_column_name,
             data_type,
-            display_type_change,
             default_change,
             not_null_change,
         } = self.op;
@@ -163,6 +162,7 @@ impl<'a, T: StorageTransaction + 'a> ExecutorNode<'a, T> for ChangeColumn<'a> {
         }
 
         let apply = {
+            let mut decode = arena.decode_context();
             let (transaction, table_codec) = arena.transaction_codec_mut();
             let table = transaction
                 .change_column(
@@ -172,9 +172,9 @@ impl<'a, T: StorageTransaction + 'a> ExecutorNode<'a, T> for ChangeColumn<'a> {
                     old_column_name,
                     new_column_name,
                     data_type,
-                    display_type_change,
                     default_change,
                     not_null_change,
+                    &mut decode,
                 )
                 .await?;
             DDLApply::upsert_table(table, true)

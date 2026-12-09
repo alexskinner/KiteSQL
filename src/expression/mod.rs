@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use self::agg::AggKind;
+use self::agg::{AggKind, AggOrder};
 use crate::catalog::{ColumnCatalog, ColumnDesc, ColumnRef};
 use crate::errors::DatabaseError;
 use crate::expression::function::scala::ScalarFunction;
@@ -37,7 +37,6 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 pub mod agg;
-pub mod agg_function;
 mod eq_col;
 mod evaluator;
 pub mod function;
@@ -114,6 +113,9 @@ pub enum ScalarExpression {
         distinct: bool,
         kind: AggKind,
         args: Vec<ExprRef>,
+        /// The directions of the order keys at the end of `args`; empty when the order
+        /// cannot change the result.
+        order_by: Vec<AggOrder>,
         ty: LogicalType,
     },
     In {
@@ -323,15 +325,7 @@ impl<A: MetaArena + ?Sized> ExprVisitorMut<A> for BindEvaluator {
     ) -> Result<(), DatabaseError> {
         self.visit(expr, arena)?;
 
-        let ty = expr.return_type(arena);
-        if ty.is_unsigned_numeric() {
-            let target_ty = match ty.as_ref() {
-                LogicalType::UTinyint => LogicalType::Tinyint,
-                LogicalType::USmallint => LogicalType::Smallint,
-                LogicalType::UInteger => LogicalType::Integer,
-                LogicalType::UBigint => LogicalType::Bigint,
-                _ => unreachable!(),
-            };
+        if let Some(target_ty) = expr.return_type(arena).unsigned_negation_type() {
             *expr = (*expr).type_cast(Cow::Owned(target_ty), arena)?;
         }
         *evaluator = Some(unary_create(expr.return_type(arena), *op)?);
@@ -345,7 +339,7 @@ impl<A: MetaArena + ?Sized> ExprVisitorMut<A> for BindEvaluator {
         left_expr: &mut ExprRef,
         right_expr: &mut ExprRef,
         evaluator: &mut Option<BinaryEvaluatorRef>,
-        ty: &mut LogicalType,
+        _ty: &mut LogicalType,
         arena: &mut A,
     ) -> Result<(), DatabaseError> {
         self.visit(left_expr, arena)?;
@@ -353,7 +347,7 @@ impl<A: MetaArena + ?Sized> ExprVisitorMut<A> for BindEvaluator {
 
         let left_ty = left_expr.return_type(arena).into_owned();
         let right_ty = right_expr.return_type(arena).into_owned();
-        let ty = binary_eval_type(op, &left_ty, &right_ty, ty)?;
+        let ty = LogicalType::max_logical_type(&left_ty, &right_ty)?.into_owned();
         *left_expr = left_expr.type_cast(Cow::Borrowed(&ty), arena)?;
         *right_expr = right_expr.type_cast(Cow::Borrowed(&ty), arena)?;
 
@@ -374,7 +368,7 @@ impl<A: MetaArena + ?Sized> ExprVisitorMut<A> for BindEvaluator {
         let mut ty = expr.return_type(arena).into_owned();
         for arg in args.iter_mut() {
             self.visit(arg, arena)?;
-            ty = LogicalType::comparison_type(&ty, &arg.return_type(arena))?.into_owned();
+            ty = LogicalType::max_logical_type(&ty, &arg.return_type(arena))?.into_owned();
         }
         *expr = expr.type_cast(Cow::Borrowed(&ty), arena)?;
         for arg in args.iter_mut() {
@@ -400,9 +394,9 @@ impl<A: MetaArena + ?Sized> ExprVisitorMut<A> for BindEvaluator {
         self.visit(right_expr, arena)?;
 
         let ty =
-            LogicalType::comparison_type(&expr.return_type(arena), &left_expr.return_type(arena))?
+            LogicalType::max_logical_type(&expr.return_type(arena), &left_expr.return_type(arena))?
                 .into_owned();
-        let ty = LogicalType::comparison_type(&ty, &right_expr.return_type(arena))?.into_owned();
+        let ty = LogicalType::max_logical_type(&ty, &right_expr.return_type(arena))?.into_owned();
         for operand in [&mut *expr, &mut *left_expr, &mut *right_expr] {
             *operand = operand.type_cast(Cow::Borrowed(&ty), arena)?;
         }
@@ -411,56 +405,6 @@ impl<A: MetaArena + ?Sized> ExprVisitorMut<A> for BindEvaluator {
 
         Ok(())
     }
-}
-
-/// The type both operands of `op` are cast to before evaluation: comparisons
-/// use [`LogicalType::comparison_type`], everything else
-/// [`LogicalType::max_logical_type`]. Every place that evaluates or folds a
-/// binary expression must agree on this, or constant folding and execution
-/// coerce differently.
-pub(crate) fn binary_operand_type<'a>(
-    op: &BinaryOperator,
-    left: &'a LogicalType,
-    right: &'a LogicalType,
-) -> Result<Cow<'a, LogicalType>, DatabaseError> {
-    match op {
-        BinaryOperator::Gt
-        | BinaryOperator::Lt
-        | BinaryOperator::GtEq
-        | BinaryOperator::LtEq
-        | BinaryOperator::Eq
-        | BinaryOperator::NotEq => LogicalType::comparison_type(left, right),
-        _ => LogicalType::max_logical_type(left, right),
-    }
-}
-
-/// The type a binary expression's operands are cast to and computed in: the operand type,
-/// except that arithmetic typed DECIMAL (by a dialect, see
-/// `SqlDialect::arithmetic_return_type`) is computed in DECIMAL even when both operands are
-/// integers.
-pub(crate) fn binary_eval_type(
-    op: &BinaryOperator,
-    left: &LogicalType,
-    right: &LogicalType,
-    result: &LogicalType,
-) -> Result<LogicalType, DatabaseError> {
-    let operand = binary_operand_type(op, left, right)?.into_owned();
-    if matches!(result, LogicalType::Decimal(..))
-        && matches!(
-            op,
-            BinaryOperator::Plus
-                | BinaryOperator::Minus
-                | BinaryOperator::Multiply
-                | BinaryOperator::Divide
-                | BinaryOperator::Modulo
-        )
-        && (operand.is_signed_numeric()
-            || operand.is_unsigned_numeric()
-            || operand == LogicalType::Boolean)
-    {
-        return Ok(LogicalType::Decimal(None, None));
-    }
-    Ok(operand)
 }
 
 #[derive(Default)]
@@ -474,6 +418,7 @@ impl ExprVisitor<dyn MetaArena + '_> for HasCountStar {
         _distinct: bool,
         _kind: &AggKind,
         args: &[ExprRef],
+        _order_by: &[AggOrder],
         _ty: &LogicalType,
         arena: &(dyn MetaArena + '_),
     ) -> Result<(), DatabaseError> {
@@ -555,16 +500,8 @@ impl TypeCast for ScalarExpression {
                     .map(|expr| expr.return_type(arena).into_owned())
                     .collect(),
             )),
-            ScalarExpression::ScalaFunction(ScalarFunction { inner, args }) => {
-                if inner.accepts_any_args() {
-                    let arg_types: Vec<LogicalType> = args
-                        .iter()
-                        .map(|arg| arena.expression(*arg).return_type(arena).into_owned())
-                        .collect();
-                    Cow::Owned(inner.return_type_for(&arg_types))
-                } else {
-                    Cow::Borrowed(inner.return_type())
-                }
+            ScalarExpression::ScalaFunction(ScalarFunction { inner, .. }) => {
+                Cow::Borrowed(inner.return_type())
             }
         }
     }
@@ -665,13 +602,23 @@ impl Explain for ExprRef {
                 args,
                 kind,
                 distinct,
+                order_by,
                 ..
             } => {
-                write!(f, "{kind:?}(")?;
+                match kind {
+                    AggKind::Udf(function) => write!(f, "{}(", function.summary().name)?,
+                    kind => write!(f, "{kind:?}(")?,
+                }
                 if kind.allow_distinct() && *distinct {
                     f.write_str("distinct ")?;
                 }
+                let (args, order_keys) = args.split_at(args.len() - order_by.len());
                 write_exprs(args, arena, f)?;
+                for (index, (order_key, order)) in order_keys.iter().zip(order_by).enumerate() {
+                    f.write_str(if index > 0 { ", " } else { " order by " })?;
+                    let field = SortField::new(*order_key, order.asc, order.nulls_first);
+                    write!(f, "{}", field.explain(arena))?;
+                }
                 f.write_str(")")
             }
             ScalarExpression::WindowCall(window) => {
@@ -799,19 +746,14 @@ impl Explain for ExprRef {
                 left_expr,
                 right_expr,
                 ..
-            } => write!(
-                f,
-                "ifnull({}, {})",
-                left_expr.explain(arena),
-                right_expr.explain(arena)
-            ),
-            ScalarExpression::NullIf {
+            }
+            | ScalarExpression::NullIf {
                 left_expr,
                 right_expr,
                 ..
             } => write!(
                 f,
-                "nullif({}, {})",
+                "ifnull({}, {})",
                 left_expr.explain(arena),
                 right_expr.explain(arena)
             ),
@@ -1001,6 +943,7 @@ impl ExprRef {
                 _distinct: bool,
                 _kind: &AggKind,
                 args: &[ExprRef],
+                _order_by: &[AggOrder],
                 _ty: &LogicalType,
                 arena: &(dyn MetaArena + '_),
             ) -> Result<(), DatabaseError> {
@@ -1101,10 +1044,6 @@ pub enum BinaryOperator {
 
     And,
     Or,
-
-    /// Case-insensitive LIKE (`ILIKE`): characters compare after simple lower-case folding.
-    ILike(Option<char>),
-    NotILike(Option<char>),
 }
 
 impl fmt::Display for BinaryOperator {
@@ -1140,14 +1079,6 @@ impl fmt::Display for BinaryOperator {
                 write!(f, "not like")?;
                 like_op(f, escape_char)
             }
-            BinaryOperator::ILike(escape_char) => {
-                write!(f, "ilike")?;
-                like_op(f, escape_char)
-            }
-            BinaryOperator::NotILike(escape_char) => {
-                write!(f, "not ilike")?;
-                like_op(f, escape_char)
-            }
         }
     }
 }
@@ -1168,10 +1099,12 @@ impl fmt::Display for UnaryOperator {
 mod test {
     use crate::catalog::{ColumnCatalog, ColumnDesc};
     use crate::db::test::build_table;
-
+    use crate::db::{ScalaFunctions, TableFunctions};
     use crate::errors::DatabaseError;
     use crate::expression::agg::AggKind;
-    use crate::expression::function::scala::{ArcScalarFunctionImpl, ScalarFunction};
+    use crate::expression::function::scala::{
+        ArcScalarFunctionImpl, ScalarFunction, ScalarFunctionImpl,
+    };
     use crate::expression::function::table::{
         ArcTableFunctionImpl, TableFunction, TableFunctionCatalog, TableFunctionImpl,
     };
@@ -1219,16 +1152,21 @@ mod test {
         let mut names = crate::storage::NameMapping::default();
         let mut table_cache = crate::storage::TableCache::default();
         let table_arena = TableArenaCell::default();
-        let mut function_registry = crate::function::registry::FunctionRegistry::new();
+        let mut scala_functions = ScalaFunctions::default();
         let current_date = CurrentDate::new();
-        function_registry.load_scalar(current_date);
+        scala_functions.insert(current_date.summary().clone(), current_date);
+        let mut table_functions = TableFunctions::default();
+        let aggregate_functions = Default::default();
         let numbers = Numbers::new();
         let mut schema = Vec::new();
         numbers.output_schema_into(table_arena.borrow_mut(), &mut schema);
-        function_registry.load_table(std::sync::Arc::new(TableFunctionCatalog {
-            schema,
-            inner: ArcTableFunctionImpl(numbers),
-        }));
+        table_functions.insert(
+            numbers.summary().clone(),
+            TableFunctionCatalog {
+                schema,
+                inner: ArcTableFunctionImpl(numbers),
+            },
+        );
         let mut plan_arena = PlanArena::new(&table_arena);
         build_table(
             &mut names,
@@ -1244,7 +1182,11 @@ mod test {
             let table = transaction.table(&names, &table_cache, "t1")?.unwrap();
             table.get_column_by_name("c3").unwrap()
         };
-        let mut context = ReferenceDecodeContext::with_functions(&function_registry);
+        let mut context = ReferenceDecodeContext::with_functions(
+            &scala_functions,
+            &table_functions,
+            &aggregate_functions,
+        );
         let empty = plan_arena.alloc_expression(ScalarExpression::Empty);
 
         fn_assert(
@@ -1382,6 +1324,7 @@ mod test {
                 distinct: true,
                 kind: AggKind::Avg,
                 args: vec![empty],
+                order_by: Vec::new(),
                 ty: LogicalType::Double,
             },
             Some(&mut context),

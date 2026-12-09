@@ -12,30 +12,32 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[cfg(all(
-    test,
-    not(feature = "async"),
-    feature = "lmdb",
-    feature = "parser",
-    not(target_arch = "wasm32")
-))]
-mod catalog_generation_tests;
 mod program;
-#[cfg(feature = "parser")]
 mod session;
-#[cfg(feature = "parser")]
-pub use crate::binder::Statement;
+pub use crate::ast::Statement;
 use crate::binder::{Binder, BinderContext};
+use crate::dialect::{DynDialect, GenericSqlDialect, SqlDialect};
 use crate::errors::DatabaseError;
 pub use crate::execution::Executor;
-use crate::execution::{DDLApply, ExecArena, ExecArenaLocalState, ExecBuffer};
+use crate::execution::{DDLApply, ExecArena, ExecBuffer, TxnPtr};
+use crate::expression::function::aggregate::AggFunctionImpl;
 use crate::expression::function::scala::ScalarFunctionImpl;
 use crate::expression::function::table::{
     ArcTableFunctionImpl, TableFunctionCatalog, TableFunctionImpl,
 };
-use crate::expression::function::FunctionSummary;
-use crate::function::core::install_core_functions;
-use crate::function::registry::FunctionRegistry;
+use crate::expression::function::FunctionRegistry;
+use crate::expression::window::WindowFunctionKind;
+use crate::function::abs::Abs;
+use crate::function::char_length::CharLength;
+use crate::function::concat_ws::ConcatWs;
+#[cfg(feature = "time")]
+use crate::function::current_date::CurrentDate;
+#[cfg(feature = "time")]
+use crate::function::current_timestamp::CurrentTimeStamp;
+use crate::function::lower::Lower;
+use crate::function::numbers::Numbers;
+use crate::function::octet_length::OctetLength;
+use crate::function::upper::Upper;
 use crate::maybe_async::MaybeSend;
 use crate::optimizer::core::hll;
 use crate::optimizer::core::statistics_meta::StatisticMetaLoader;
@@ -47,6 +49,7 @@ use crate::optimizer::rule::normalization::NormalizationRuleImpl;
 use crate::orm::{FromQueryRow, FromTxnRow};
 use crate::planner::operator::Operator;
 use crate::planner::{ExecMetaArena, LogicalPlan, MetaArena, PlanArena, TableArenaCell};
+use crate::serdes::ReferenceDecodeContext;
 #[cfg(all(not(target_arch = "wasm32"), feature = "lmdb"))]
 use crate::storage::lmdb::{LmdbConfig, LmdbStorage};
 #[cfg(not(feature = "async"))]
@@ -56,17 +59,16 @@ use crate::storage::rocksdb::{OptimisticRocksStorage, RocksStorage, StorageConfi
 use crate::storage::table_codec::TableCodec;
 use crate::storage::{
     CheckpointableStorage, NameMapping, StatisticsMetaCache, Storage, StorageTransaction,
-    TableCache, TransactionIsolationLevel,
+    TableCache, TransactionIsolationLevel, ViewCache,
 };
 use crate::types::tuple::{Schema, SchemaView, TupleImpl};
 use crate::types::value::DataValue;
 use crate::types::LogicalType;
 use ordered_float::OrderedFloat;
 pub use program::{Param, Program, ProgramIter};
-#[cfg(feature = "parser")]
-pub use session::Session;
+pub use session::{Session, SessionIter};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::marker::PhantomData;
 use std::mem;
 use std::ops::Deref;
@@ -108,28 +110,17 @@ impl<T> Drop for OwnedPtr<T> {
 
 pub(crate) type Execution<'a, 'p, A, T> = (ExecMetaArena<A>, (Executor<'p>, ExecArena<'p, 'a, T>));
 
-pub(crate) type ScalaFunctions = HashMap<FunctionSummary, Arc<dyn ScalarFunctionImpl>>;
-pub(crate) type TableFunctions = HashMap<FunctionSummary, TableFunctionCatalog>;
-
-struct BuildParams {
-    histogram_buckets: Option<usize>,
-    hll_precision: Option<u8>,
-    statistics_relative_error: Option<f64>,
-    parser_recursion_limit: Option<usize>,
-    #[cfg(feature = "parser")]
-    dialect_registry: crate::dialect::DialectRegistry,
-    transaction_isolation: Option<TransactionIsolationLevel>,
-    scalar_functions: Vec<Arc<dyn ScalarFunctionImpl>>,
-    table_functions: Vec<Arc<dyn TableFunctionImpl>>,
-    aggregate_functions: Vec<Arc<dyn crate::expression::agg_function::AggregateFunctionImpl>>,
-    function_packs: Vec<Arc<dyn crate::function::pack::FunctionPack>>,
-}
+pub(crate) type ScalaFunctions = FunctionRegistry<Arc<dyn ScalarFunctionImpl>>;
+pub(crate) type TableFunctions = FunctionRegistry<TableFunctionCatalog>;
+pub(crate) type AggFunctions = FunctionRegistry<Arc<dyn AggFunctionImpl>>;
+pub(crate) type FunctionRegistries<'a> = (&'a ScalaFunctions, &'a TableFunctions, &'a AggFunctions);
 
 pub enum CatalogKind {
     Table(crate::catalog::TableName),
     View(crate::catalog::TableName),
     ScalarFunction(Arc<dyn ScalarFunctionImpl>),
     TableFunction(Arc<dyn TableFunctionImpl>),
+    AggFunction(Arc<dyn AggFunctionImpl>),
 }
 
 #[maybe_async]
@@ -138,14 +129,14 @@ pub(crate) trait BindSource {
     type Transaction: StorageTransaction;
 
     type Storage: Storage;
+    type Dialect: SqlDialect;
 
     /// `read_only` lets a fresh transaction use the storage's read path; executors
     /// that already hold a transaction ignore it.
     async fn execute<F>(self, read_only: bool, build: F) -> Result<Self::Iter, DatabaseError>
     where
         F: for<'s> FnOnce(
-                &'s State<Self::Storage>,
-                CatalogView<'s>,
+                &'s State<Self::Storage, Self::Dialect>,
                 &Self::Transaction,
             ) -> Result<(Executor<'s>, PlanArena<'s>), DatabaseError>
             + MaybeSend;
@@ -164,7 +155,7 @@ pub(crate) trait BindSource {
 ///
 /// The builder wires together storage, built-in functions and optional runtime
 /// features before the database is opened.
-pub struct DataBaseBuilder {
+pub struct DataBaseBuilder<D: SqlDialect = GenericSqlDialect> {
     #[cfg(all(
         not(target_arch = "wasm32"),
         any(feature = "rocksdb", feature = "lmdb")
@@ -173,18 +164,12 @@ pub struct DataBaseBuilder {
     histogram_buckets: Option<usize>,
     hll_precision: Option<u8>,
     statistics_relative_error: Option<f64>,
-    parser_recursion_limit: Option<usize>,
     transaction_isolation: Option<TransactionIsolationLevel>,
-    #[cfg(feature = "parser")]
-    dialect_registry: crate::dialect::DialectRegistry,
+    dialect: D,
     #[cfg(all(not(target_arch = "wasm32"), feature = "rocksdb"))]
     storage_config: StorageConfig,
     #[cfg(all(not(target_arch = "wasm32"), feature = "lmdb"))]
     lmdb_config: LmdbConfig,
-    scalar_functions: Vec<Arc<dyn ScalarFunctionImpl>>,
-    table_functions: Vec<Arc<dyn TableFunctionImpl>>,
-    aggregate_functions: Vec<Arc<dyn crate::expression::agg_function::AggregateFunctionImpl>>,
-    function_packs: Vec<Arc<dyn crate::function::pack::FunctionPack>>,
 }
 
 impl DataBaseBuilder {
@@ -213,22 +198,29 @@ impl DataBaseBuilder {
             histogram_buckets: None,
             hll_precision: None,
             statistics_relative_error: None,
-            parser_recursion_limit: None,
             transaction_isolation: None,
-            #[cfg(feature = "parser")]
-            dialect_registry: crate::dialect::DialectRegistry::new(),
+            dialect: GenericSqlDialect::new(),
             #[cfg(all(not(target_arch = "wasm32"), feature = "rocksdb"))]
             storage_config: Default::default(),
             #[cfg(all(not(target_arch = "wasm32"), feature = "lmdb"))]
             lmdb_config: Default::default(),
-            scalar_functions: Vec::new(),
-            table_functions: Vec::new(),
-            aggregate_functions: Vec::new(),
-            function_packs: Vec::new(),
         }
     }
+}
 
-    /// Sets the default histogram bucket count used by `ANALYZE`.
+impl DataBaseBuilder {
+    /// Sets the SQL parser recursion limit of the default [`GenericSqlDialect`]. Unset uses
+    /// the parser's default limit. Higher limits may require a larger thread stack for
+    /// deeply nested SQL.
+    pub fn parser_recursion_limit(mut self, limit: usize) -> Self {
+        self.dialect = GenericSqlDialect::new().with_recursion_limit(limit);
+        self
+    }
+}
+
+impl<D: SqlDialect> DataBaseBuilder<D> {
+    /// Sets the maximum histogram bucket count used by `ANALYZE` (default: 10).
+    /// The actual count is limited by the number of non-NULL samples.
     pub fn histogram_buckets(mut self, buckets: usize) -> Self {
         self.histogram_buckets = Some(buckets);
         self
@@ -254,81 +246,30 @@ impl DataBaseBuilder {
         self
     }
 
-    /// Sets the SQL parser recursion limit. Unset uses the parser's default limit.
-    /// Higher limits may require a larger thread stack for deeply nested SQL.
-    #[cfg(feature = "parser")]
-    pub fn parser_recursion_limit(mut self, limit: usize) -> Self {
-        self.parser_recursion_limit = Some(limit);
-        self
-    }
-
-    /// Registers a SQL dialect.
-    #[cfg(feature = "parser")]
-    pub fn register_dialect(mut self, dialect: Arc<dyn crate::dialect::SqlDialect>) -> Self {
-        self.dialect_registry.register(dialect);
-        self
-    }
-
-    /// Sets the default SQL dialect. The default is "generic".
-    #[cfg(feature = "parser")]
-    pub fn default_dialect(mut self, name: &str) -> Result<Self, DatabaseError> {
-        self.dialect_registry.set_default(name)?;
-        Ok(self)
-    }
-
     /// Sets the transaction isolation level used by database-created transactions.
     pub fn transaction_isolation(mut self, isolation: TransactionIsolationLevel) -> Self {
         self.transaction_isolation = Some(isolation);
         self
     }
 
-    /// Register a scalar function that will be available in the database.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// let db = DataBaseBuilder::path("./data")
-    ///     .register_scalar_function(MyFunction::new())
-    ///     .build()?;
-    /// ```
-    pub fn register_scalar_function(mut self, function: Arc<dyn ScalarFunctionImpl>) -> Self {
-        self.scalar_functions.push(function);
-        self
-    }
-
-    /// Register a table function that will be available in the database.
-    pub fn register_table_function(mut self, function: Arc<dyn TableFunctionImpl>) -> Self {
-        self.table_functions.push(function);
-        self
-    }
-
-    /// Register an aggregate function that will be available in the database.
-    ///
-    /// A registered aggregate function with the same name as a built-in aggregate (e.g. `sum`, `count`)
-    /// overrides the built-in, following the same policy as scalar functions.
-    pub fn register_aggregate_function(
-        mut self,
-        function: Arc<dyn crate::expression::agg_function::AggregateFunctionImpl>,
-    ) -> Self {
-        self.aggregate_functions.push(function);
-        self
-    }
-
-    /// Install a function pack, adding all functions from the pack to the database.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// let db = DataBaseBuilder::path("./data")
-    ///     .with_function_pack(Arc::new(MyDialectFunctions))
-    ///     .build()?;
-    /// ```
-    pub fn with_function_pack(
-        mut self,
-        pack: Arc<dyn crate::function::pack::FunctionPack>,
-    ) -> Self {
-        self.function_packs.push(pack);
-        self
+    /// Sets the SQL dialect used to parse and bind statements, [`GenericSqlDialect`] by default.
+    pub fn dialect<T: SqlDialect>(self, dialect: T) -> DataBaseBuilder<T> {
+        DataBaseBuilder {
+            #[cfg(all(
+                not(target_arch = "wasm32"),
+                any(feature = "rocksdb", feature = "lmdb")
+            ))]
+            path: self.path,
+            histogram_buckets: self.histogram_buckets,
+            hll_precision: self.hll_precision,
+            statistics_relative_error: self.statistics_relative_error,
+            transaction_isolation: self.transaction_isolation,
+            dialect,
+            #[cfg(all(not(target_arch = "wasm32"), feature = "rocksdb"))]
+            storage_config: self.storage_config,
+            #[cfg(all(not(target_arch = "wasm32"), feature = "lmdb"))]
+            lmdb_config: self.lmdb_config,
+        }
     }
 
     /// Enables or disables RocksDB statistics collection.
@@ -404,68 +345,47 @@ impl DataBaseBuilder {
     }
 
     /// Builds a database using a custom storage implementation.
-    pub fn build_with_storage<T: Storage>(self, storage: T) -> Result<Database<T>, DatabaseError> {
-        Self::_build(
+    pub fn build_with_storage<T: Storage>(
+        self,
+        storage: T,
+    ) -> Result<Database<T, D>, DatabaseError> {
+        Self::_build::<T>(
             storage,
-            BuildParams {
-                histogram_buckets: self.histogram_buckets,
-                hll_precision: self.hll_precision,
-                statistics_relative_error: self.statistics_relative_error,
-                parser_recursion_limit: self.parser_recursion_limit,
-                #[cfg(feature = "parser")]
-                dialect_registry: self.dialect_registry,
-                transaction_isolation: self.transaction_isolation,
-                scalar_functions: self.scalar_functions,
-                table_functions: self.table_functions,
-                aggregate_functions: self.aggregate_functions,
-                function_packs: self.function_packs,
-            },
+            self.histogram_buckets,
+            self.hll_precision,
+            self.statistics_relative_error,
+            self.transaction_isolation,
+            self.dialect,
         )
     }
 
     /// Builds a database for the current target platform.
     #[cfg(all(target_arch = "wasm32", feature = "wasm"))]
-    pub fn build(self) -> Result<Database<MemoryStorage>, DatabaseError> {
+    pub fn build(self) -> Result<Database<MemoryStorage, D>, DatabaseError> {
         let storage = MemoryStorage::new();
 
-        Self::_build(
+        Self::_build::<MemoryStorage>(
             storage,
-            BuildParams {
-                histogram_buckets: self.histogram_buckets,
-                hll_precision: self.hll_precision,
-                statistics_relative_error: self.statistics_relative_error,
-                parser_recursion_limit: self.parser_recursion_limit,
-                #[cfg(feature = "parser")]
-                dialect_registry: self.dialect_registry,
-                transaction_isolation: self.transaction_isolation,
-                scalar_functions: self.scalar_functions,
-                table_functions: self.table_functions,
-                aggregate_functions: self.aggregate_functions,
-                function_packs: self.function_packs,
-            },
+            self.histogram_buckets,
+            self.hll_precision,
+            self.statistics_relative_error,
+            self.transaction_isolation,
+            self.dialect,
         )
     }
 
     /// Builds a RocksDB-backed database.
     #[cfg(all(not(target_arch = "wasm32"), feature = "rocksdb"))]
-    pub fn build_rocksdb(self) -> Result<Database<RocksStorage>, DatabaseError> {
+    pub fn build_rocksdb(self) -> Result<Database<RocksStorage, D>, DatabaseError> {
         let storage = RocksStorage::with_config(self.path, self.storage_config)?;
 
-        Self::_build(
+        Self::_build::<RocksStorage>(
             storage,
-            BuildParams {
-                histogram_buckets: self.histogram_buckets,
-                hll_precision: self.hll_precision,
-                statistics_relative_error: self.statistics_relative_error,
-                parser_recursion_limit: self.parser_recursion_limit,
-                #[cfg(feature = "parser")]
-                dialect_registry: self.dialect_registry,
-                transaction_isolation: self.transaction_isolation,
-                scalar_functions: self.scalar_functions,
-                table_functions: self.table_functions,
-                aggregate_functions: self.aggregate_functions,
-                function_packs: self.function_packs,
-            },
+            self.histogram_buckets,
+            self.hll_precision,
+            self.statistics_relative_error,
+            self.transaction_isolation,
+            self.dialect,
         )
     }
 
@@ -473,88 +393,58 @@ impl DataBaseBuilder {
     ///
     /// This is convenient for tests, examples and temporary workloads.
     #[cfg(not(feature = "async"))]
-    pub fn build_in_memory(self) -> Result<Database<MemoryStorage>, DatabaseError> {
+    pub fn build_in_memory(self) -> Result<Database<MemoryStorage, D>, DatabaseError> {
         let storage = MemoryStorage::new();
 
-        Self::_build(
+        Self::_build::<MemoryStorage>(
             storage,
-            BuildParams {
-                histogram_buckets: self.histogram_buckets,
-                hll_precision: self.hll_precision,
-                statistics_relative_error: self.statistics_relative_error,
-                parser_recursion_limit: self.parser_recursion_limit,
-                #[cfg(feature = "parser")]
-                dialect_registry: self.dialect_registry,
-                transaction_isolation: self.transaction_isolation,
-                scalar_functions: self.scalar_functions,
-                table_functions: self.table_functions,
-                aggregate_functions: self.aggregate_functions,
-                function_packs: self.function_packs,
-            },
+            self.histogram_buckets,
+            self.hll_precision,
+            self.statistics_relative_error,
+            self.transaction_isolation,
+            self.dialect,
         )
     }
 
     /// Builds a LMDB-backed database.
     #[cfg(all(not(target_arch = "wasm32"), feature = "lmdb"))]
-    pub fn build_lmdb(self) -> Result<Database<LmdbStorage>, DatabaseError> {
+    pub fn build_lmdb(self) -> Result<Database<LmdbStorage, D>, DatabaseError> {
         let storage = LmdbStorage::with_config(self.path, self.lmdb_config)?;
 
-        Self::_build(
+        Self::_build::<LmdbStorage>(
             storage,
-            BuildParams {
-                histogram_buckets: self.histogram_buckets,
-                hll_precision: self.hll_precision,
-                statistics_relative_error: self.statistics_relative_error,
-                parser_recursion_limit: self.parser_recursion_limit,
-                #[cfg(feature = "parser")]
-                dialect_registry: self.dialect_registry,
-                transaction_isolation: self.transaction_isolation,
-                scalar_functions: self.scalar_functions,
-                table_functions: self.table_functions,
-                aggregate_functions: self.aggregate_functions,
-                function_packs: self.function_packs,
-            },
+            self.histogram_buckets,
+            self.hll_precision,
+            self.statistics_relative_error,
+            self.transaction_isolation,
+            self.dialect,
         )
     }
 
     #[cfg(all(not(target_arch = "wasm32"), feature = "rocksdb"))]
     /// Builds a RocksDB-backed database that uses optimistic transactions.
-    pub fn build_optimistic(self) -> Result<Database<OptimisticRocksStorage>, DatabaseError> {
+    #[cfg(all(not(target_arch = "wasm32"), feature = "rocksdb"))]
+    pub fn build_optimistic(self) -> Result<Database<OptimisticRocksStorage, D>, DatabaseError> {
         let storage = OptimisticRocksStorage::with_config(self.path, self.storage_config)?;
 
-        Self::_build(
+        Self::_build::<OptimisticRocksStorage>(
             storage,
-            BuildParams {
-                histogram_buckets: self.histogram_buckets,
-                hll_precision: self.hll_precision,
-                statistics_relative_error: self.statistics_relative_error,
-                parser_recursion_limit: self.parser_recursion_limit,
-                #[cfg(feature = "parser")]
-                dialect_registry: self.dialect_registry,
-                transaction_isolation: self.transaction_isolation,
-                scalar_functions: self.scalar_functions,
-                table_functions: self.table_functions,
-                aggregate_functions: self.aggregate_functions,
-                function_packs: self.function_packs,
-            },
+            self.histogram_buckets,
+            self.hll_precision,
+            self.statistics_relative_error,
+            self.transaction_isolation,
+            self.dialect,
         )
     }
 
-    fn _build<T: Storage>(storage: T, params: BuildParams) -> Result<Database<T>, DatabaseError> {
-        let BuildParams {
-            histogram_buckets,
-            hll_precision,
-            statistics_relative_error,
-            parser_recursion_limit,
-            #[cfg(feature = "parser")]
-            dialect_registry,
-            transaction_isolation,
-            scalar_functions,
-            table_functions,
-            aggregate_functions,
-            function_packs,
-        } = params;
-
+    fn _build<T: Storage>(
+        storage: T,
+        histogram_buckets: Option<usize>,
+        hll_precision: Option<u8>,
+        statistics_relative_error: Option<f64>,
+        transaction_isolation: Option<TransactionIsolationLevel>,
+        dialect: D,
+    ) -> Result<Database<T, D>, DatabaseError> {
         if matches!(histogram_buckets, Some(0)) {
             return Err(DatabaseError::InvalidValue(
                 "histogram buckets must be >= 1".to_string(),
@@ -577,85 +467,45 @@ impl DataBaseBuilder {
                 )));
             }
         }
-        if matches!(parser_recursion_limit, Some(0)) {
-            return Err(DatabaseError::InvalidValue(
-                "parser recursion limit must be >= 1".to_string(),
-            ));
-        }
         let transaction_isolation =
             transaction_isolation.unwrap_or_else(|| storage.default_transaction_isolation());
         storage.validate_transaction_isolation(transaction_isolation)?;
         let meta_cache = StatisticsMetaCache::default();
         let table_arena = TableArenaCell::default();
 
-        let mut function_registry = FunctionRegistry::new();
-        install_core_functions(&mut function_registry, table_arena.borrow_mut())?;
-
-        function_registry.mark_builtins_loaded();
-
-        for function in scalar_functions {
-            function_registry.register_scalar(function)?;
-        }
-
-        for function in table_functions {
-            let mut schema = Schema::new();
-            function.output_schema_into(table_arena.borrow_mut(), &mut schema);
-            let catalog = TableFunctionCatalog {
-                inner: ArcTableFunctionImpl(function),
-                schema,
-            };
-            function_registry.register_table(Arc::new(catalog))?;
-        }
-
-        for function in aggregate_functions {
-            function_registry.register_aggregate(function)?;
-        }
-
-        for pack in function_packs {
-            pack.install(&mut function_registry)?;
-        }
-
-        #[cfg(feature = "parser")]
-        let default_dialect = dialect_registry.default_dialect();
-
-        // Generation 0: the base catalog, published like every later generation.
-        let live_catalogs = LiveCatalogs::default();
-        let generation_0 = Arc::new(PublishedCatalog::new(
-            table_arena,
+        let mut state = State {
+            scala_functions: Default::default(),
+            table_functions: Default::default(),
+            aggregate_functions: Default::default(),
             meta_cache,
-            0,
-            &live_catalogs,
-        ));
-        let placeholder = Arc::new(PublishedCatalog::new(
-            TableArenaCell::default(),
-            StatisticsMetaCache::default(),
-            0,
-            &live_catalogs,
-        ));
-        let state = State {
-            function_registry,
-            published: arc_swap::ArcSwap::new(generation_0),
-            generation_counter: std::sync::atomic::AtomicU64::new(0),
-            retained: std::sync::OnceLock::new(),
-            placeholder,
-            live_catalogs,
+            table_arena,
             optimizer_pipeline: optimizer_pipeline(),
             histogram_buckets,
             hll_precision,
             statistics_relative_error: statistics_relative_error.map(OrderedFloat),
-            parser_recursion_limit,
-            #[cfg(feature = "parser")]
-            dialect_registry,
-            #[cfg(feature = "parser")]
-            default_dialect,
+            dialect,
             _p: Default::default(),
         };
+
+        for ty in Abs::types() {
+            state.load_scalar_function(Abs::new(ty))?;
+        }
+        state.load_scalar_function(CharLength::new("char_length".to_lowercase()))?;
+        state.load_scalar_function(CharLength::new("character_length".to_lowercase()))?;
+        state.load_scalar_function(ConcatWs::new())?;
+        #[cfg(feature = "time")]
+        state.load_scalar_function(CurrentDate::new())?;
+        #[cfg(feature = "time")]
+        state.load_scalar_function(CurrentTimeStamp::new())?;
+        state.load_scalar_function(Lower::new())?;
+        state.load_scalar_function(OctetLength::new())?;
+        state.load_scalar_function(Upper::new())?;
+        state.load_table_function(Numbers::new())?;
 
         Ok(Database {
             storage,
             transaction_isolation,
             state,
-            id: Arc::new(()),
         })
     }
 }
@@ -838,11 +688,10 @@ fn statement_stamp<T: StorageTransaction>(
 #[maybe_async]
 async fn start_execution<'a, 'p, T: StorageTransaction + 'p, A: MetaArena + 'p>(
     table_cache: &'p TableCache,
+    functions: FunctionRegistries<'p>,
     transaction: &'a mut T,
     mut executor: Executor<'p>,
     plan_arena: A,
-    function_registry: Option<&'p crate::function::registry::FunctionRegistry>,
-    enable_undo: bool,
 ) -> Result<Execution<'a, 'p, A, T>, DatabaseError>
 where
     'p: 'a,
@@ -850,11 +699,10 @@ where
     let mut plan_arena = ExecMetaArena::new(plan_arena);
     let arena = start_execution_inner(
         table_cache,
+        functions,
         transaction,
         &mut executor,
         &mut plan_arena,
-        function_registry,
-        enable_undo,
     )
     .await?;
 
@@ -864,363 +712,151 @@ where
 #[maybe_async]
 async fn start_execution_inner<'a, 'p, T: StorageTransaction + 'p, A: MetaArena + 'p>(
     table_cache: &'p TableCache,
+    functions: FunctionRegistries<'p>,
     transaction: &'a mut T,
     executor: &mut Executor<'p>,
     plan_arena: &mut ExecMetaArena<A>,
-    function_registry: Option<&'p crate::function::registry::FunctionRegistry>,
-    enable_statement_undo: bool,
 ) -> Result<ExecArena<'p, 'a, T>, DatabaseError>
 where
     'p: 'a,
 {
     let stamp = statement_stamp(transaction, executor.plan())?;
     let iters = executor.buffer.iter_slots(executor.iters());
-    let mut arena = ExecArena::new(table_cache, transaction)
-        .with_iters(iters)
-        .with_statement_undo(enable_statement_undo);
-    if let Some(registry) = function_registry {
-        arena = arena.with_function_registry(registry);
-    }
+    let mut arena = ExecArena::new(table_cache, functions, transaction).with_iters(iters);
     executor.buffer.set_statement_stamp(stamp);
     executor.start(&mut arena, plan_arena).await?;
 
     Ok(arena)
 }
 
-/// A borrowed view of one catalog generation: the table arena and the statistics cache that
-/// belong to it. Plans borrow a view for as long as they live; the owner of the view (a
-/// [`CatalogRef`], a [`PrivateCatalog`] or a retained generation) keeps it alive.
-#[derive(Clone, Copy)]
-pub(crate) struct CatalogView<'a> {
-    pub(crate) arena: &'a TableArenaCell,
-    pub(crate) meta: &'a StatisticsMetaCache,
-}
-
-/// An owned handle on one published catalog generation.
-///
-/// Holding a `CatalogRef` keeps its generation alive; the generation is freed when the last
-/// handle (and the database's own pointer, once a newer generation replaces it) is dropped.
-/// Accessors borrow from `&self`, so nothing can outlive the handle.
-#[derive(Clone)]
-pub(crate) struct CatalogRef(Arc<PublishedCatalog>);
-
-impl CatalogRef {
-    pub(crate) fn generation(&self) -> u64 {
-        self.0.generation
-    }
-
-    pub(crate) fn arena(&self) -> &TableArenaCell {
-        &self.0.arena
-    }
-
-    pub(crate) fn view(&self) -> CatalogView<'_> {
-        self.0.view()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn meta(&self) -> &StatisticsMetaCache {
-        &self.0.meta
-    }
-}
-
-/// Counts a database's live [`PublishedCatalog`]s in tests; empty otherwise.
-#[derive(Clone, Default)]
-pub(crate) struct LiveCatalogs {
-    #[cfg(test)]
-    count: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-impl LiveCatalogs {
-    fn token(&self) -> LiveCatalogToken {
-        #[cfg(test)]
-        self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        LiveCatalogToken {
-            #[cfg(test)]
-            count: self.count.clone(),
-        }
-    }
-
-    #[cfg(all(
-        test,
-        feature = "lmdb",
-        feature = "parser",
-        not(target_arch = "wasm32")
-    ))]
-    pub(crate) fn count(&self) -> usize {
-        self.count.load(std::sync::atomic::Ordering::SeqCst)
-    }
-}
-
-/// Held by each [`PublishedCatalog`]; gives its count back on drop (in tests).
-struct LiveCatalogToken {
-    #[cfg(test)]
-    count: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-#[cfg(test)]
-impl Drop for LiveCatalogToken {
-    fn drop(&mut self) {
-        self.count.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-/// One catalog generation.
-///
-/// Generation 0 is built from the database's base catalog when it opens; every later one is
-/// either rebuilt from committed storage by a `Session` commit ([`Database::publish_catalog`])
-/// or produced by a `&mut Database` entry point. All of them live in [`State::published`] and
-/// are reference counted, so a generation is freed as soon as nothing pins it.
-pub(crate) struct PublishedCatalog {
-    arena: TableArenaCell,
-    meta: StatisticsMetaCache,
-    /// Strictly increasing across every generation this database stores.
-    generation: u64,
-    _live: LiveCatalogToken,
-}
-
-impl PublishedCatalog {
-    fn new(
-        arena: TableArenaCell,
-        meta: StatisticsMetaCache,
-        generation: u64,
-        live: &LiveCatalogs,
-    ) -> Self {
-        Self {
-            arena,
-            meta,
-            generation,
-            _live: live.token(),
-        }
-    }
-
-    pub(crate) fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    pub(crate) fn view(&self) -> CatalogView<'_> {
-        CatalogView {
-            arena: &self.arena,
-            meta: &self.meta,
-        }
-    }
-}
-
-fn next_generation(counter: &std::sync::atomic::AtomicU64) -> u64 {
-    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
-}
-
-/// A generation taken out of [`State::published`] by a `&mut Database` entry point; see
-/// [`State::edit_catalog`].
-struct CatalogEdit<'s, S> {
-    state: &'s State<S>,
-    catalog: Option<PublishedCatalog>,
-}
-
-impl<S> CatalogEdit<'_, S> {
-    /// The arena to edit in place (through its cell) and the statistics to edit.
-    fn parts(&mut self) -> (&TableArenaCell, &mut StatisticsMetaCache) {
-        let catalog = self
-            .catalog
-            .as_mut()
-            .expect("catalog is taken only on drop");
-        (&catalog.arena, &mut catalog.meta)
-    }
-}
-
-impl<S> Drop for CatalogEdit<'_, S> {
-    fn drop(&mut self) {
-        if let Some(mut catalog) = self.catalog.take() {
-            catalog.generation = next_generation(&self.state.generation_counter);
-            self.state.published.store(Arc::new(catalog));
-        }
-    }
-}
-/// A generation lent out for the whole `&Database` borrow, as [`Program`]s need.
-///
-/// Append-only while the database is shared; emptied by the next `&mut Database` entry point.
-/// Only generations a program was prepared against land here, each at most once.
-struct RetainedCatalog {
-    catalog: Arc<PublishedCatalog>,
-    next: std::sync::OnceLock<Box<RetainedCatalog>>,
-}
-
-/// A catalog a session builds for itself from its own transaction's view of storage.
-pub(crate) struct PrivateCatalog {
-    pub(crate) arena: TableArenaCell,
-    pub(crate) meta: StatisticsMetaCache,
-}
-
-impl PrivateCatalog {
-    pub(crate) fn as_ref(&self) -> CatalogView<'_> {
-        CatalogView {
-            arena: &self.arena,
-            meta: &self.meta,
-        }
-    }
-}
-
-pub(crate) struct State<S> {
-    function_registry: FunctionRegistry,
-    /// The newest catalog generation. Readers pin it by cloning the `Arc`.
-    published: arc_swap::ArcSwap<PublishedCatalog>,
-    /// Source of generation numbers; only ever increases.
-    generation_counter: std::sync::atomic::AtomicU64,
-    /// Generations lent to programs for the whole `&Database` borrow. See [`RetainedCatalog`].
-    retained: std::sync::OnceLock<Box<RetainedCatalog>>,
-    /// Empty catalog parked in `published` while a `&mut` entry point swaps generations.
-    /// Never visible to a reader.
-    placeholder: Arc<PublishedCatalog>,
-    live_catalogs: LiveCatalogs,
+pub(crate) struct State<S, D> {
+    scala_functions: ScalaFunctions,
+    table_functions: TableFunctions,
+    aggregate_functions: AggFunctions,
+    meta_cache: StatisticsMetaCache,
+    table_arena: TableArenaCell,
     optimizer_pipeline: HepOptimizerPipeline,
     histogram_buckets: Option<usize>,
     hll_precision: Option<u8>,
     statistics_relative_error: Option<OrderedFloat<f64>>,
-    #[cfg_attr(not(feature = "parser"), allow(dead_code))]
-    parser_recursion_limit: Option<usize>,
-    #[cfg(feature = "parser")]
-    dialect_registry: crate::dialect::DialectRegistry,
-    #[cfg(feature = "parser")]
-    default_dialect: Arc<dyn crate::dialect::SqlDialect>,
+    dialect: D,
     _p: PhantomData<S>,
 }
 
-impl<S: Storage> State<S> {
-    #[cfg(feature = "parser")]
-    pub(crate) fn parser_recursion_limit(&self) -> Option<usize> {
-        self.parser_recursion_limit
+impl<S: Storage, D: SqlDialect> State<S, D> {
+    pub(crate) fn dialect(&self) -> &D {
+        &self.dialect
     }
 
-    #[cfg(feature = "parser")]
-    pub(crate) fn dialect_registry(&self) -> &crate::dialect::DialectRegistry {
-        &self.dialect_registry
+    fn scala_functions(&self) -> &ScalaFunctions {
+        &self.scala_functions
     }
-
-    #[cfg(feature = "parser")]
-    pub(crate) fn dialect(&self) -> &dyn crate::dialect::SqlDialect {
-        self.default_dialect.as_ref()
+    fn table_functions(&self) -> &TableFunctions {
+        &self.table_functions
     }
-
-    pub(crate) fn function_registry(&self) -> &FunctionRegistry {
-        &self.function_registry
+    fn aggregate_functions(&self) -> &AggFunctions {
+        &self.aggregate_functions
     }
-
-    pub(crate) fn scala_functions_arc(&self) -> Arc<ScalaFunctions> {
-        Arc::new(self.function_registry.scalar_functions().clone())
-    }
-
-    pub(crate) fn table_functions_arc(&self) -> Arc<TableFunctions> {
-        Arc::new(
-            self.function_registry
-                .table_functions()
-                .iter()
-                .map(|(k, v)| (k.clone(), (**v).clone()))
-                .collect(),
+    pub(crate) fn functions(&self) -> FunctionRegistries<'_> {
+        (
+            self.scala_functions(),
+            self.table_functions(),
+            self.aggregate_functions(),
         )
     }
-    /// Pins the newest catalog generation.
-    pub(crate) fn catalog(&self) -> CatalogRef {
-        CatalogRef(self.published.load_full())
+    pub(crate) fn meta_cache(&self) -> &StatisticsMetaCache {
+        &self.meta_cache
+    }
+    pub(crate) fn names(&self) -> &NameMapping {
+        &self.table_arena.borrow().names
+    }
+    pub(crate) fn table_cache(&self) -> &TableCache {
+        &self.table_arena.borrow().tables
+    }
+    pub(crate) fn view_cache(&self) -> &ViewCache {
+        &self.table_arena.borrow().views
+    }
+    pub(crate) fn table_arena(&self) -> &TableArenaCell {
+        &self.table_arena
     }
 
-    fn next_generation(&self) -> u64 {
-        next_generation(&self.generation_counter)
-    }
-
-    /// Lends `catalog`'s generation for as long as `self` is borrowed, for plans (programs)
-    /// that must outlive any handle the caller could keep. Each generation is retained at
-    /// most once, until the next `&mut Database` entry point.
-    pub(crate) fn retain(&self, catalog: &CatalogRef) -> &PublishedCatalog {
-        let mut slot = &self.retained;
-        loop {
-            match slot.get() {
-                Some(node) => {
-                    if node.catalog.generation == catalog.generation() {
-                        return &node.catalog;
-                    }
-                    slot = &node.next;
-                }
-                None => {
-                    // Lost a race to another retainer: keep walking from what it appended.
-                    let _ = slot.set(Box::new(RetainedCatalog {
-                        catalog: catalog.0.clone(),
-                        next: std::sync::OnceLock::new(),
-                    }));
-                }
-            }
+    fn load_scalar_function(
+        &mut self,
+        function: Arc<dyn ScalarFunctionImpl>,
+    ) -> Result<(), DatabaseError> {
+        let summary = function.summary();
+        summary.check_name()?;
+        summary.check_arg_types()?;
+        // The binder resolves a call as an aggregate before it does as a scalar function.
+        if self.aggregate_functions.contains_name(&summary.name) {
+            return Err(DatabaseError::InvalidValue(format!(
+                "function `{}` is already an aggregate function",
+                summary.name
+            )));
         }
+        self.scala_functions
+            .insert(function.summary().clone(), function);
+        Ok(())
     }
 
-    /// Drops every retained generation. Needs `&mut`, so no program can still borrow one.
-    pub(crate) fn release_retained(&mut self) {
-        // Unlinked one node at a time, so a long chain does not recurse on drop.
-        let mut next = self.retained.take();
-        while let Some(mut node) = next {
-            next = node.next.take();
+    fn load_aggregate_function(
+        &mut self,
+        function: Arc<dyn AggFunctionImpl>,
+    ) -> Result<(), DatabaseError> {
+        let summary = function.summary();
+        summary.check_name()?;
+        summary.check_arg_types()?;
+        // A built-in aggregate or window function would be bound instead, and the aggregate
+        // would be bound instead of a scalar function.
+        let name = &summary.name;
+        if WindowFunctionKind::from_name(name).is_some() {
+            return Err(DatabaseError::InvalidValue(format!(
+                "function `{name}` is a built-in aggregate or window function"
+            )));
         }
-    }
-
-    /// Takes the newest generation out for a `&mut Database` entry point to edit in place.
-    /// The edited generation is published again, under a new number, when the guard drops,
-    /// on every path (errors and cancelled futures included).
-    ///
-    /// Only for callers holding `&mut Database` that ran [`State::release_retained`] first;
-    /// it takes `&self` so the state can still be read while the guard is alive.
-    fn edit_catalog(&self) -> CatalogEdit<'_, S> {
-        let current = self.published.swap(self.placeholder.clone());
-        // With `&mut self` no transaction, iterator or program can pin a generation, so this
-        // is the only pointer left; copy it if that ever stops being true.
-        let catalog = Arc::try_unwrap(current).unwrap_or_else(|shared| {
-            PublishedCatalog::new(
-                TableArenaCell::new(shared.arena.borrow().clone()),
-                StatisticsMetaCache {
-                    indexes: shared.meta.indexes.clone(),
-                    columns: shared.meta.columns.clone(),
-                },
-                shared.generation,
-                &self.live_catalogs,
-            )
-        });
-        CatalogEdit {
-            state: self,
-            catalog: Some(catalog),
+        if self.scala_functions.contains_name(name) {
+            return Err(DatabaseError::InvalidValue(format!(
+                "function `{name}` is already a scalar function"
+            )));
         }
-    }
-
-    fn load_scalar_function(&mut self, function: Arc<dyn ScalarFunctionImpl>) {
-        self.function_registry.load_scalar(function);
+        // An operator on the result reads it by the declared type.
+        if *function.return_type() == LogicalType::Any {
+            return Err(DatabaseError::InvalidValue(format!(
+                "aggregate function `{name}` must declare a return type other than ANY"
+            )));
+        }
+        self.aggregate_functions
+            .insert(function.summary().clone(), function);
+        Ok(())
     }
 
     fn load_table_function(
         &mut self,
         function: Arc<dyn TableFunctionImpl>,
     ) -> Result<(), DatabaseError> {
-        self.release_retained();
-        let mut edit = self.edit_catalog();
-        let (arena, _) = edit.parts();
+        function.summary().check_name()?;
+        function.summary().check_arg_types()?;
+        let summary = function.summary().clone();
         let mut schema = Schema::new();
-        function.output_schema_into(arena.borrow_mut(), &mut schema);
-        let table_function = TableFunctionCatalog {
-            inner: ArcTableFunctionImpl(function),
-            schema,
-        };
-        drop(edit);
-        self.function_registry.load_table(Arc::new(table_function));
-        let mut edit = self.edit_catalog();
-        let (arena, _) = edit.parts();
-        Self::recycle_arena(arena, &self.function_registry)
+        function.output_schema_into(self.table_arena.borrow_mut(), &mut schema);
+        self.table_functions.insert(
+            summary,
+            TableFunctionCatalog {
+                schema,
+                inner: ArcTableFunctionImpl(function),
+            },
+        );
+        Ok(())
     }
 
-    fn recycle_arena(
-        arena: &TableArenaCell,
-        function_registry: &FunctionRegistry,
-    ) -> Result<(), DatabaseError> {
+    fn recycle_table_arena(&mut self) -> Result<(), DatabaseError> {
         let mut live_columns = HashSet::new();
         {
             let mut live = |column: &crate::catalog::ColumnRef| {
                 live_columns.insert(column.pos());
             };
 
-            let table_arena = arena.borrow();
+            let table_arena = self.table_arena.borrow();
             for table in table_arena.tables.values() {
                 for column in table.columns() {
                     live(column);
@@ -1230,23 +866,20 @@ impl<S: Storage> State<S> {
                 view.visit_column_refs(table_arena, &mut live)?;
             }
 
-            for function in function_registry.table_functions().values() {
+            for function in self.table_functions.values() {
                 for column in &function.schema {
                     live(column);
                 }
             }
         }
-        arena
+        self.table_arena
             .borrow_mut()
             .recycle_unreferenced_positions(live_columns);
         Ok(())
     }
 
-    /// Binds and optimizes against an explicit catalog generation, so one statement never
-    /// mixes two generations (the shared latest one, or a session's private one).
-    pub(crate) fn build_plan_in<'a, T: StorageTransaction, A: AsRef<[(usize, LogicalType)]>, F>(
+    pub(crate) fn build_plan<'a, T: StorageTransaction, A: AsRef<[(usize, LogicalType)]>, F>(
         &'a self,
-        catalog: CatalogView<'a>,
         params: A,
         transaction: &T,
         build: F,
@@ -1257,16 +890,16 @@ impl<S: Storage> State<S> {
             &mut PlanArena<'a>,
         ) -> Result<LogicalPlan, DatabaseError>,
     {
-        let mut arena = PlanArena::new(catalog.arena);
-        let tables = catalog.arena.borrow();
+        let mut arena = PlanArena::new(self.table_arena());
         let mut binder = Binder::new(
             BinderContext::new(
-                &tables.names,
-                &tables.tables,
-                &tables.views,
+                self.names(),
+                self.table_cache(),
+                self.view_cache(),
                 transaction,
-                self.function_registry(),
-                #[cfg(feature = "parser")]
+                self.scala_functions(),
+                self.table_functions(),
+                self.aggregate_functions(),
                 self.dialect(),
             ),
             &params,
@@ -1274,10 +907,10 @@ impl<S: Storage> State<S> {
         );
         let source_plan = build(&mut binder, &mut arena)?;
         drop(binder);
-        let mut plan = self
-            .optimizer_pipeline
-            .instantiate(source_plan)
-            .find_best(Some(&StatisticMetaLoader::new(catalog.meta)), &mut arena)?;
+        let mut plan = self.optimizer_pipeline.instantiate(source_plan).find_best(
+            Some(&StatisticMetaLoader::new(self.meta_cache())),
+            &mut arena,
+        )?;
 
         if let Operator::Analyze(op) = &mut plan.operator {
             if op.histogram_buckets.is_none() {
@@ -1297,118 +930,33 @@ impl<S: Storage> State<S> {
 }
 
 #[maybe_async]
-impl<S: Storage> State<S> {
+impl<S: Storage, D: SqlDialect> State<S, D> {
     pub(crate) async fn execute<'a, 'p, 'txn, A: MetaArena + 'p>(
         &'p self,
         transaction: &'a mut S::TransactionType<'txn>,
         executor: Executor<'p>,
         plan_arena: A,
-        enable_undo: bool,
     ) -> Result<Execution<'a, 'p, A, S::TransactionType<'txn>>, DatabaseError>
     where
         S: 'txn,
         'txn: 'p,
         'p: 'a,
     {
-        // The plan's own catalog generation, never the current one: they can differ.
-        let table_cache = &plan_arena.table_arena_cell().borrow().tables;
         start_execution(
-            table_cache,
+            self.table_cache(),
+            self.functions(),
             transaction,
             executor,
             plan_arena,
-            Some(&self.function_registry),
-            enable_undo,
         )
         .await
     }
 
-    /// Rebuilds a whole catalog from what `transaction` sees in storage, starting from a copy
-    /// of `base` so positions of function schemas and other arena users stay valid.
-    ///
-    /// With a session's own transaction this includes its uncommitted DDL.
-    pub(crate) async fn build_catalog<T: StorageTransaction>(
-        &self,
-        base: CatalogView<'_>,
-        transaction: &T,
-    ) -> Result<PrivateCatalog, DatabaseError> {
-        let mut arena = base.arena.borrow().clone();
-        arena.tables.clear();
-        arena.views.clear();
-        arena.names = NameMapping::default();
-        let arena = TableArenaCell::new(arena);
-        let mut meta = StatisticsMetaCache::default();
-        let mut table_codec = TableCodec::default();
-
-        let mut table_names = Vec::new();
-        {
-            let mut iter = transaction.tables(&mut table_codec).await?;
-            while let Some(table_meta) = iter.try_next(arena.borrow_mut()).await? {
-                table_names.push(table_meta.table_name);
-            }
-        }
-        let mut view_names = Vec::new();
-        {
-            let mut iter = transaction.views(&mut table_codec).await?;
-            while let Some(name) = iter.try_next(arena.borrow_mut()).await? {
-                view_names.push(name);
-            }
-        }
-
-        for name in table_names {
-            let Some(table) = transaction
-                .load_table(&mut table_codec, arena.borrow_mut(), &name)
-                .await?
-            else {
-                continue;
-            };
-            let table_id = table.id();
-            for index in table.indexes() {
-                let index_id = arena.borrow().index(*index).id;
-                if let Some(stats) = transaction
-                    .index_statistics(&mut table_codec, table_id, index_id, arena.borrow_mut())
-                    .await?
-                {
-                    meta.indexes.insert((table_id, index_id), stats);
-                }
-            }
-            for column in table.columns() {
-                let column_id = {
-                    let arena = arena.borrow();
-                    let column = arena.column(*column);
-                    column
-                        .id()
-                        .ok_or_else(|| DatabaseError::invalid_column(column.name()))?
-                };
-                if let Some(stats) = transaction
-                    .column_statistics(&mut table_codec, table_id, column_id, arena.borrow_mut())
-                    .await?
-                {
-                    meta.columns.insert((table_id, column_id), stats);
-                }
-            }
-            arena.borrow_mut().insert_table(table);
-        }
-        for name in view_names {
-            if let Some((view_id, view)) = transaction
-                .load_view(&mut table_codec, &arena, &self.function_registry, name)
-                .await?
-            {
-                arena.borrow_mut().insert_view(view_id, view);
-            }
-        }
-        Self::recycle_arena(&arena, &self.function_registry)?;
-        Ok(PrivateCatalog { arena, meta })
-    }
-
     pub(crate) async fn execute_mut<'a, 'txn, A, F>(
-        &'a self,
-        table_arena: &'a TableArenaCell,
-        meta_cache: &StatisticsMetaCache,
+        &'a mut self,
         transaction: &'a mut S::TransactionType<'txn>,
         params: A,
         build: F,
-        enable_undo: bool,
     ) -> Result<Execution<'a, 'a, PlanArena<'a>, S::TransactionType<'txn>>, DatabaseError>
     where
         S: 'txn,
@@ -1418,6 +966,19 @@ impl<S: Storage> State<S> {
             &mut PlanArena<'a>,
         ) -> Result<LogicalPlan, DatabaseError>,
     {
+        let State {
+            scala_functions,
+            table_functions,
+            aggregate_functions,
+            meta_cache,
+            table_arena,
+            optimizer_pipeline,
+            histogram_buckets,
+            hll_precision,
+            statistics_relative_error,
+            dialect,
+            ..
+        } = self;
         let arena = table_arena.borrow();
         let table_cache = &arena.tables;
         let mut plan_arena = PlanArena::new(table_arena);
@@ -1427,29 +988,29 @@ impl<S: Storage> State<S> {
                 table_cache,
                 &arena.views,
                 transaction,
-                &self.function_registry,
-                #[cfg(feature = "parser")]
-                self.dialect(),
+                scala_functions,
+                table_functions,
+                aggregate_functions,
+                dialect,
             ),
             &params,
             None,
         );
         let source_plan = build(&mut binder, &mut plan_arena)?;
         drop(binder);
-        let mut plan = self
-            .optimizer_pipeline
+        let mut plan = optimizer_pipeline
             .instantiate(source_plan)
             .find_best(Some(&StatisticMetaLoader::new(meta_cache)), &mut plan_arena)?;
 
         if let Operator::Analyze(op) = &mut plan.operator {
             if op.histogram_buckets.is_none() {
-                op.histogram_buckets = self.histogram_buckets;
+                op.histogram_buckets = *histogram_buckets;
             }
             if op.hll_precision.is_none() {
-                op.hll_precision = self.hll_precision;
+                op.hll_precision = *hll_precision;
             }
             if op.statistics_relative_error.is_none() {
-                op.statistics_relative_error = self.statistics_relative_error;
+                op.statistics_relative_error = *statistics_relative_error;
             }
         }
 
@@ -1457,30 +1018,34 @@ impl<S: Storage> State<S> {
         let executor = Executor::new(plan, &plan_arena);
         start_execution(
             table_cache,
+            (scala_functions, table_functions, aggregate_functions),
             transaction,
             executor,
             plan_arena,
-            Some(&self.function_registry),
-            enable_undo,
         )
         .await
     }
 }
 
 /// Main database handle for executing SQL and creating transactions.
-pub struct Database<S: Storage> {
+pub struct Database<S: Storage, D: SqlDialect = GenericSqlDialect> {
     pub(crate) storage: S,
     pub(crate) transaction_isolation: TransactionIsolationLevel,
-    pub(crate) state: State<S>,
-    /// Unique identity for this database instance, used to detect cross-database program usage.
-    pub(crate) id: Arc<()>,
+    pub(crate) state: State<S, D>,
+}
+
+impl<S: Storage> Database<S, DynDialect> {
+    /// Selects a registered dialect for subsequent SQL parsing and binding.
+    /// Returns `false` and leaves the dialect unchanged if `name` is not registered.
+    pub fn switch_dialect(&mut self, name: &str) -> bool {
+        self.state.dialect.switch(name)
+    }
 }
 
 impl DDLApply {
-    fn apply_to(
+    fn apply_to<S: Storage, D: SqlDialect>(
         self,
-        table_arena: &TableArenaCell,
-        meta_cache: &mut StatisticsMetaCache,
+        state: &mut State<S, D>,
         plan_arena: &mut PlanArena,
     ) -> Result<bool, DatabaseError> {
         let mut catalog_changed = false;
@@ -1491,26 +1056,26 @@ impl DDLApply {
             } => {
                 let table = table.transplant_to_table_arena(plan_arena)?;
                 if clear_statistics {
-                    meta_cache.remove_table(table.id());
+                    state.meta_cache.remove_table(table.id());
                 }
-                table_arena.borrow_mut().insert_table(table);
+                state.table_arena.borrow_mut().insert_table(table);
                 catalog_changed = true;
             }
             DDLApply::DropTable { name } => {
-                let arena = table_arena.borrow_mut();
+                let arena = state.table_arena.borrow_mut();
                 if let Some(meta) = arena.names.remove(&name) {
                     arena.tables.remove(&meta.id);
-                    meta_cache.remove_table(meta.id);
+                    state.meta_cache.remove_table(meta.id);
                 }
                 catalog_changed = true;
             }
             DDLApply::UpsertView { id, view } => {
                 plan_arena.materialize_into_table_arena();
-                table_arena.borrow_mut().insert_view(id, view);
+                state.table_arena.borrow_mut().insert_view(id, view);
                 catalog_changed = true;
             }
             DDLApply::DropView { name } => {
-                let arena = table_arena.borrow_mut();
+                let arena = state.table_arena.borrow_mut();
                 if let Some(meta) = arena.names.remove(&name) {
                     arena.views.remove(&meta.id);
                 }
@@ -1521,17 +1086,17 @@ impl DDLApply {
                 index_id,
                 meta,
             } => {
-                meta_cache.indexes.insert((table_id, index_id), meta);
+                state.meta_cache.indexes.insert((table_id, index_id), meta);
             }
             DDLApply::RemoveIndexStatistics { table_id, index_id } => {
-                meta_cache.indexes.remove(&(table_id, index_id));
+                state.meta_cache.indexes.remove(&(table_id, index_id));
             }
             DDLApply::UpsertColumnStatistics {
                 table_id,
                 column_id,
                 meta,
             } => {
-                meta_cache.columns.insert((table_id, column_id), meta);
+                state.meta_cache.columns.insert((table_id, column_id), meta);
             }
         }
         Ok(catalog_changed)
@@ -1539,7 +1104,7 @@ impl DDLApply {
 }
 
 #[maybe_async]
-impl<S: Storage> Database<S> {
+impl<S: Storage, D: SqlDialect> Database<S, D> {
     pub(crate) async fn execute_mut<A, F>(
         &mut self,
         context: &str,
@@ -1571,83 +1136,44 @@ impl<S: Storage> Database<S> {
         ) -> Result<LogicalPlan, DatabaseError>,
         C: ConsumeMut<S>,
     {
-        self.state.release_retained();
-        // `&mut self`: nothing else can pin this generation, so it is edited in place.
-        let mut edit = self.state.edit_catalog();
-        let (arena, meta) = edit.parts();
-        let transaction = OwnedPtr::new(self.storage.transaction_with_functions(
-            self.transaction_isolation,
-            false,
-            Some(self.state.scala_functions_arc()),
-            Some(self.state.table_functions_arc()),
-        )?);
-
-        let (plan_arena, executor) = unsafe {
-            self.state
-                .execute_mut(arena, &*meta, &mut *transaction.get(), params, build, false)
+        let transaction = OwnedPtr::new(
+            self.storage
+                .transaction_with_isolation(self.transaction_isolation, false)?,
+        );
+        let state = TxnPtr::new(std::ptr::from_mut(&mut self.state));
+        let (plan_arena, executor) = match unsafe {
+            (&mut *state.get())
+                .execute_mut(&mut *transaction.get(), params, build)
                 .await
+        } {
+            Ok(result) => result,
+            Err(err) => return Err(err.with_sql_context(context)),
+        };
+        let (result, mut plan_arena, apply) = match async {
+            let mut iter = TransactionIter::new(plan_arena, executor);
+            let result = consume.consume(&mut iter).await?;
+            let (arena, apply) = iter.done_with_ddl_apply().await?;
+            Ok::<_, DatabaseError>((result, arena, apply))
         }
-        .map_err(|err| err.with_sql_context(context))?;
+        .await
+        {
+            Ok(result) => result,
+            Err(err) => return Err(err.with_sql_context(context)),
+        };
 
-        let mut iter = TransactionIter::new(plan_arena, executor);
-        let result = consume
-            .consume(&mut iter)
-            .await
-            .map_err(|err| err.with_sql_context(context))?;
-        let (mut plan_arena, apply) = iter
-            .done_with_ddl_apply()
-            .await
-            .map_err(|err| err.with_sql_context(context))?;
-
-        unsafe { transaction.into_inner() }
-            .commit()
-            .await
-            .map_err(|err| err.with_sql_context(context))?;
+        if let Err(err) = unsafe { transaction.into_inner() }.commit().await {
+            return Err(err.with_sql_context(context));
+        }
 
         let mut catalog_changed = false;
-        for apply_item in apply {
-            catalog_changed |= apply_item
-                .apply_to(arena, meta, &mut plan_arena)
+        for apply in apply {
+            catalog_changed |= unsafe { apply.apply_to(&mut *state.get(), &mut plan_arena) }
                 .map_err(|err| err.with_sql_context(context))?;
         }
         if catalog_changed {
-            State::<S>::recycle_arena(arena, &self.state.function_registry)?;
+            unsafe { (&mut *state.get()).recycle_table_arena() }?;
         }
         Ok(result)
-    }
-
-    /// Publishes the committed catalog to every statement that starts from now on, without
-    /// `&mut self`: rebuilds a generation from committed storage and swaps it in.
-    /// Statements and transactions already running keep the generation they pinned; the
-    /// replaced generation is freed once the last of them lets go.
-    pub(crate) async fn publish_catalog(&self) -> Result<(), DatabaseError> {
-        loop {
-            // Load before reading storage: a publisher that swaps in after this load makes the
-            // swap below fail, and one that swapped before it committed before this snapshot.
-            let current = self.state.published.load_full();
-            let transaction = self.storage.transaction_with_functions(
-                self.storage.default_transaction_isolation(),
-                true,
-                Some(self.state.scala_functions_arc()),
-                Some(self.state.table_functions_arc()),
-            )?;
-            let built = self
-                .state
-                .build_catalog(current.view(), &transaction)
-                .await?;
-            drop(transaction);
-            let next = Arc::new(PublishedCatalog::new(
-                built.arena,
-                built.meta,
-                self.state.next_generation(),
-                &self.state.live_catalogs,
-            ));
-            let previous = self.state.published.compare_and_swap(&current, next);
-            if Arc::ptr_eq(&*previous, &current) {
-                return Ok(());
-            }
-            // Lost the race to another publisher: rebuild on top of its generation.
-        }
     }
 
     pub async fn analyze(&mut self, table_name: impl AsRef<str>) -> Result<(), DatabaseError> {
@@ -1661,37 +1187,43 @@ impl<S: Storage> Database<S> {
 
     pub async fn load(&mut self, kind: CatalogKind) -> Result<(), DatabaseError> {
         match kind {
-            CatalogKind::ScalarFunction(function) => {
-                self.state.load_scalar_function(function);
+            CatalogKind::ScalarFunction(function) => self.state.load_scalar_function(function),
+            CatalogKind::AggFunction(function) => self.state.load_aggregate_function(function),
+            CatalogKind::TableFunction(function) => {
+                self.state.load_table_function(function)?;
+                self.state.recycle_table_arena()?;
                 Ok(())
             }
-            CatalogKind::TableFunction(function) => self.state.load_table_function(function),
             CatalogKind::Table(name) => {
-                self.state.release_retained();
-                // `&mut self`: nothing else can pin this generation, so edit it in place.
-                let mut edit = self.state.edit_catalog();
-                let (arena, meta_cache) = edit.parts();
-                let transaction = self.storage.transaction_with_functions(
+                let transaction = self.storage.transaction_with_isolation(
                     self.storage.default_transaction_isolation(),
                     true,
-                    Some(self.state.scala_functions_arc()),
-                    Some(self.state.table_functions_arc()),
                 )?;
                 let mut table_codec = TableCodec::default();
+                let mut decode = ReferenceDecodeContext::with_functions(
+                    &self.state.scala_functions,
+                    &self.state.table_functions,
+                    &self.state.aggregate_functions,
+                );
                 let table = transaction
-                    .load_table(&mut table_codec, arena.borrow_mut(), &name)
+                    .load_table(
+                        &mut table_codec,
+                        self.state.table_arena.borrow_mut(),
+                        &name,
+                        &mut decode,
+                    )
                     .await?
                     .ok_or(DatabaseError::TableNotFound)?;
                 let mut indexes = Vec::new();
                 let mut columns = Vec::new();
                 for index in table.indexes() {
-                    let index_id = arena.borrow().index(*index).id;
+                    let index_id = self.state.table_arena.borrow().index(*index).id;
                     if let Some(meta) = transaction
                         .index_statistics(
                             &mut table_codec,
                             table.id(),
                             index_id,
-                            arena.borrow_mut(),
+                            self.state.table_arena.borrow_mut(),
                         )
                         .await?
                     {
@@ -1700,7 +1232,7 @@ impl<S: Storage> Database<S> {
                 }
                 for column in table.columns() {
                     let column_id = {
-                        let table_arena = arena.borrow();
+                        let table_arena = self.state.table_arena.borrow();
                         let column = table_arena.column(*column);
                         column
                             .id()
@@ -1711,7 +1243,7 @@ impl<S: Storage> Database<S> {
                             &mut table_codec,
                             table.id(),
                             column_id,
-                            arena.borrow_mut(),
+                            self.state.table_arena.borrow_mut(),
                         )
                         .await?
                     {
@@ -1719,40 +1251,42 @@ impl<S: Storage> Database<S> {
                     }
                 }
                 let table_id = table.id();
-                drop(transaction);
-                meta_cache.remove_table(table_id);
-                meta_cache
+                self.state.meta_cache.remove_table(table_id);
+                self.state
+                    .meta_cache
                     .indexes
                     .extend(indexes.into_iter().map(|(id, meta)| ((table_id, id), meta)));
-                meta_cache
+                self.state
+                    .meta_cache
                     .columns
                     .extend(columns.into_iter().map(|(id, meta)| ((table_id, id), meta)));
-                arena.borrow_mut().insert_table(table);
-                State::<S>::recycle_arena(arena, &self.state.function_registry)
+                self.state.table_arena.borrow_mut().insert_table(table);
+                self.state.recycle_table_arena()?;
+                Ok(())
             }
             CatalogKind::View(name) => {
-                self.state.release_retained();
-                let mut edit = self.state.edit_catalog();
-                let (arena, _) = edit.parts();
-                let transaction = self.storage.transaction_with_functions(
+                let transaction = self.storage.transaction_with_isolation(
                     self.storage.default_transaction_isolation(),
                     true,
-                    Some(self.state.scala_functions_arc()),
-                    Some(self.state.table_functions_arc()),
                 )?;
                 let mut table_codec = TableCodec::default();
                 let (view_id, view) = transaction
                     .load_view(
                         &mut table_codec,
-                        arena,
-                        &self.state.function_registry,
+                        &self.state.table_arena,
+                        &self.state.scala_functions,
+                        &self.state.table_functions,
+                        &self.state.aggregate_functions,
                         name.clone(),
                     )
                     .await?
                     .ok_or(DatabaseError::ViewNotFound)?;
-                drop(transaction);
-                arena.borrow_mut().insert_view(view_id, view);
-                State::<S>::recycle_arena(arena, &self.state.function_registry)
+                self.state
+                    .table_arena
+                    .borrow_mut()
+                    .insert_view(view_id, view);
+                self.state.recycle_table_arena()?;
+                Ok(())
             }
         }
     }
@@ -1763,54 +1297,15 @@ impl<S: Storage> Database<S> {
     /// transactional context until [`Transaction::commit`] is called.
     /// A `read_only` transaction rejects statements that write; on LMDB it runs
     /// alongside the single writer instead of waiting for it.
-    /// Creates a new transaction with statement-level atomicity.
-    ///
-    /// When a DML statement fails partway through, only that statement's changes
-    /// are rolled back while the transaction remains open. This matches MySQL
-    /// semantics and is the default for explicit transactions.
-    ///
-    /// For read-only transactions, statement undo is skipped as an optimization.
-    pub fn new_transaction(&self, read_only: bool) -> Result<Transaction<'_, S>, DatabaseError> {
-        self.new_transaction_with_undo(read_only, !read_only)
-    }
-
-    /// Creates a new transaction without statement-level undo.
-    ///
-    /// Use this for implicit autocommit-style patterns where the entire transaction
-    /// is dropped on failure. Skips undo recording for performance.
-    pub fn new_transaction_without_undo(
-        &self,
-        read_only: bool,
-    ) -> Result<Transaction<'_, S>, DatabaseError> {
-        self.new_transaction_with_undo(read_only, false)
-    }
-
-    /// Creates a new transaction with explicit undo control.
-    ///
-    /// `enable_undo`: Whether to enable statement-level undo for this transaction.
-    /// Should be true for explicit transactions to allow statements to be rolled back
-    /// individually while keeping the transaction open. Should be false for implicit
-    /// autocommit transactions where the entire transaction is dropped on failure.
-    pub fn new_transaction_with_undo(
-        &self,
-        read_only: bool,
-        enable_undo: bool,
-    ) -> Result<Transaction<'_, S>, DatabaseError> {
-        let catalog = self.state.catalog();
-        let transaction = self.storage.transaction_with_functions(
-            self.transaction_isolation,
-            read_only,
-            Some(self.state.scala_functions_arc()),
-            Some(self.state.table_functions_arc()),
-        )?;
+    pub fn new_transaction(&self, read_only: bool) -> Result<Transaction<'_, S, D>, DatabaseError> {
+        let transaction = self
+            .storage
+            .transaction_with_isolation(self.transaction_isolation, read_only)?;
 
         Ok(Transaction {
             inner: transaction,
             state: &self.state,
-            catalog,
             read_only,
-            enable_undo,
-            db_id: self.id.clone(),
         })
     }
 
@@ -1828,15 +1323,6 @@ impl<S: Storage> Database<S> {
     #[inline]
     pub fn transaction_isolation(&self) -> TransactionIsolationLevel {
         self.transaction_isolation
-    }
-
-    /// Creates a session for SQL transaction control.
-    ///
-    /// The session borrows the database and provides BEGIN, COMMIT, ROLLBACK,
-    /// and SET autocommit control. See [`crate::db::session::Session`] for usage patterns.
-    #[cfg(feature = "parser")]
-    pub fn session(&self) -> crate::db::session::Session<'_, S> {
-        crate::db::session::Session::new(self)
     }
 }
 
@@ -1863,39 +1349,29 @@ impl<S: Storage> ConsumeMut<S> for () {
 }
 
 #[maybe_async]
-impl<'a, S: Storage> BindSource for &'a Database<S> {
+impl<'a, S: Storage, D: SqlDialect> BindSource for &'a Database<S, D> {
     type Iter = DatabaseIter<'a, S>;
     type Transaction = S::TransactionType<'a>;
 
     type Storage = S;
+    type Dialect = D;
 
     async fn execute<F>(self, read_only: bool, build: F) -> Result<Self::Iter, DatabaseError>
     where
         F: for<'s> FnOnce(
-                &'s State<S>,
-                CatalogView<'s>,
+                &'s State<S, D>,
                 &Self::Transaction,
             ) -> Result<(Executor<'s>, PlanArena<'s>), DatabaseError>
             + MaybeSend,
     {
-        let transaction = OwnedPtr::new(PinnedTransaction {
-            transaction: self.storage.transaction_with_functions(
-                self.transaction_isolation,
-                read_only,
-                Some(self.state.scala_functions_arc()),
-                Some(self.state.table_functions_arc()),
-            )?,
-            catalog: self.state.catalog(),
-        });
-        // SAFETY: the transaction and its pinned catalog stay boxed, and so in place, until
-        // the iterator is gone.
-        let PinnedTransaction {
-            transaction: tx,
-            catalog,
-        } = unsafe { &mut *transaction.get() };
-        let (executor, arena) = build(&self.state, catalog.view(), tx)?;
-        // Disable undo for autocommit: entire transaction is dropped on failure
-        let (arena, executor) = self.state.execute(tx, executor, arena, false).await?;
+        let transaction = OwnedPtr::new(
+            self.storage
+                .transaction_with_isolation(self.transaction_isolation, read_only)?,
+        );
+        // SAFETY: the transaction stays boxed, and so in place, until the iterator is gone.
+        let tx = unsafe { &mut *transaction.get() };
+        let (executor, arena) = build(&self.state, tx)?;
+        let (arena, executor) = self.state.execute(tx, executor, arena).await?;
         Ok(DatabaseIter {
             inner: Some(OwnedPtr::new(TransactionIter::new(arena, executor))),
             transaction: Some(transaction),
@@ -1911,23 +1387,18 @@ impl<'a, S: Storage> BindSource for &'a Database<S> {
             &mut PlanArena<'_>,
         ) -> Result<LogicalPlan, DatabaseError>,
     {
-        let transaction = self.storage.transaction_with_functions(
-            self.transaction_isolation,
-            true,
-            Some(self.state.scala_functions_arc()),
-            Some(self.state.table_functions_arc()),
-        )?;
-        let catalog = self.state.catalog();
-        let (plan, mut arena) =
-            self.state
-                .build_plan_in(catalog.view(), params, &transaction, build)?;
+        let transaction = self
+            .storage
+            .transaction_with_isolation(self.transaction_isolation, true)?;
+        let (plan, mut arena) = self.state.build_plan(params, &transaction, build)?;
         Ok(plan.explain(&mut arena, 0))
     }
 }
 
-impl<S> Database<S>
+impl<S, D> Database<S, D>
 where
     S: CheckpointableStorage,
+    D: SqlDialect,
 {
     /// Creates an online consistent checkpoint in `path`.
     ///
@@ -2261,14 +1732,7 @@ where
 pub struct DatabaseIter<'a, S: Storage + 'a> {
     // Dropped before `transaction`, which it borrows; `done` takes both out.
     pub(crate) inner: Option<OwnedPtr<TransactionIter<'a, 'a, S::TransactionType<'a>>>>,
-    pub(crate) transaction: Option<OwnedPtr<PinnedTransaction<'a, S>>>,
-}
-
-/// An autocommit transaction with the catalog generation its statements were bound against.
-/// Boxed together in [`DatabaseIter`], so the generation lives exactly as long as the plans.
-pub(crate) struct PinnedTransaction<'a, S: Storage + 'a> {
-    pub(crate) transaction: S::TransactionType<'a>,
-    pub(crate) catalog: CatalogRef,
+    pub(crate) transaction: Option<OwnedPtr<S::TransactionType<'a>>>,
 }
 
 #[maybe_async]
@@ -2306,10 +1770,7 @@ impl<'a, S: Storage> DatabaseIter<'a, S> {
         }
         if let Some(transaction) = self.transaction.take() {
             // SAFETY: the iterator that borrowed the transaction is gone.
-            unsafe { transaction.into_inner() }
-                .transaction
-                .commit()
-                .await?;
+            unsafe { transaction.into_inner() }.commit().await?;
         }
         Ok(())
     }
@@ -2334,21 +1795,14 @@ impl<S: Storage> ResultIter for DatabaseIter<'_, S> {
 }
 
 /// Explicit transaction handle created by [`Database::new_transaction`].
-pub struct Transaction<'a, S: Storage + 'a> {
+pub struct Transaction<'a, S: Storage + 'a, D: SqlDialect = GenericSqlDialect> {
     pub(crate) inner: S::TransactionType<'a>,
-    pub(crate) state: &'a State<S>,
-    /// The catalog generation this transaction binds against, pinned when the transaction
-    /// was created. All statements in this transaction use this generation, never the
-    /// latest one, ensuring consistent schema even if other sessions publish DDL.
-    pub(crate) catalog: CatalogRef,
-    pub(crate) read_only: bool,
-    pub(crate) enable_undo: bool,
-    /// Database instance ID this transaction belongs to.
-    pub(crate) db_id: Arc<()>,
+    pub(crate) state: &'a State<S, D>,
+    read_only: bool,
 }
 
 #[maybe_async]
-impl<'txn, S: Storage> Transaction<'txn, S> {
+impl<'txn, S: Storage, D: SqlDialect> Transaction<'txn, S, D> {
     /// Commits the current transaction.
     pub async fn commit(self) -> Result<(), DatabaseError> {
         self.inner.commit().await?;
@@ -2358,33 +1812,28 @@ impl<'txn, S: Storage> Transaction<'txn, S> {
 }
 
 #[maybe_async]
-impl<'a, 'txn, S: Storage> BindSource for &'a mut Transaction<'txn, S> {
+impl<'a, 'txn, S: Storage, D: SqlDialect> BindSource for &'a mut Transaction<'txn, S, D> {
     type Iter = TransactionIter<'a, 'a, S::TransactionType<'txn>>;
     type Transaction = S::TransactionType<'txn>;
 
     type Storage = S;
+    type Dialect = D;
 
     async fn execute<F>(self, _read_only: bool, build: F) -> Result<Self::Iter, DatabaseError>
     where
         F: for<'s> FnOnce(
-                &'s State<S>,
-                CatalogView<'s>,
+                &'s State<S, D>,
                 &Self::Transaction,
             ) -> Result<(Executor<'s>, PlanArena<'s>), DatabaseError>
             + MaybeSend,
     {
-        // Pass the transaction's pinned catalog to the build closure, ensuring ORM
-        // operations bind against the same generation throughout the transaction.
-        let (executor, arena) = build(self.state, self.catalog.view(), &self.inner)?;
+        let (executor, arena) = build(self.state, &self.inner)?;
         if self.read_only && !executor.plan().operator.command_type().is_read_only() {
             return Err(DatabaseError::UnsupportedStmt(
                 "cannot write in a read-only transaction".into(),
             ));
         }
-        let (arena, executor) = self
-            .state
-            .execute(&mut self.inner, executor, arena, self.enable_undo)
-            .await?;
+        let (arena, executor) = self.state.execute(&mut self.inner, executor, arena).await?;
         Ok(TransactionIter::new(arena, executor))
     }
 
@@ -2397,9 +1846,7 @@ impl<'a, 'txn, S: Storage> BindSource for &'a mut Transaction<'txn, S> {
             &mut PlanArena<'_>,
         ) -> Result<LogicalPlan, DatabaseError>,
     {
-        let (plan, mut arena) =
-            self.state
-                .build_plan_in(self.catalog.view(), params, &self.inner, build)?;
+        let (plan, mut arena) = self.state.build_plan(params, &self.inner, build)?;
         Ok(plan.explain(&mut arena, 0))
     }
 }
@@ -2445,40 +1892,12 @@ impl<'p, T: StorageTransaction + 'p> TransactionGuard<'_, 'p, T> {
                 )))
             }
             Ok(false) => {
-                self.arena.clear_undo_log();
                 self.finish(Some(&mut executor.buffer));
                 Ok(None)
             }
-            Err(original_err) => {
-                // Release iterators before rollback to avoid &mut aliasing
-                self.arena.release_iters(Some(&mut executor.buffer));
-
-                let undo_log = self.arena.take_undo_log();
-                let rollback_result = {
-                    // Now safe to access transaction mutably since iters are released
-                    let mut state = ExecArenaLocalState {
-                        transaction: self.arena.transaction,
-                        table_codec: &mut executor.buffer.table_codec,
-                        bound_buffers: &mut executor.buffer.bound_buffers,
-                        result: &mut executor.buffer.result,
-                        plan_arena,
-                        iters: &mut self.arena.iters,
-                        ddl_apply: &mut self.arena.ddl_apply,
-                    };
-                    let (transaction, table_codec) = state.transaction_codec_mut();
-                    undo_log.rollback(transaction, table_codec).await
-                };
-
-                // Mark guard as inactive (iters already recycled above)
-                self.active = false;
-
-                match rollback_result {
-                    Ok(()) => Err(original_err),
-                    Err(rollback_err) => Err(DatabaseError::StatementRollbackFailed {
-                        statement_error: original_err.to_string(),
-                        rollback_error: rollback_err.to_string(),
-                    }),
-                }
+            Err(err) => {
+                self.finish(Some(&mut executor.buffer));
+                Err(err)
             }
         }
     }
@@ -2854,6 +2273,31 @@ pub(crate) mod test {
         Ok(())
     }
 
+    #[cfg(feature = "time")]
+    #[test]
+    async fn function_default_survives_table_reload() -> Result<(), DatabaseError> {
+        let storage = crate::storage::new_test_storage().await;
+        {
+            let mut db = DataBaseBuilder::path(".").build_with_storage(storage.clone())?;
+            db.ddl("create table t (id int primary key, v timestamp default current_timestamp)")
+                .await?;
+        }
+
+        let mut db = DataBaseBuilder::path(".").build_with_storage(storage)?;
+        db.load(CatalogKind::Table("t".into())).await?;
+        db.run("insert into t (id) values (1)")
+            .await?
+            .done()
+            .await?;
+        let mut iter = db.run("select v from t").await?;
+        assert_eq!(
+            iter.next_tuple(|_, row| matches!(row[0], DataValue::Time64(..)))
+                .await?,
+            Some(true),
+        );
+        iter.done().await
+    }
+
     pub(crate) async fn build_table<T: StorageTransaction>(
         names: &mut NameMapping,
         table_cache: &mut TableCache,
@@ -2884,10 +2328,8 @@ pub(crate) mod test {
                 plan_arena,
                 "t1".to_string(),
                 columns,
+                &[],
                 false,
-                Vec::new(),
-                Vec::new(),
-                std::collections::BTreeMap::new(),
             )
             .await?
         {
@@ -2941,31 +2383,6 @@ pub(crate) mod test {
         };
         iter.done()?;
         Ok(value)
-    }
-
-    #[cfg(feature = "time")]
-    #[test]
-    async fn function_default_survives_table_reload() -> Result<(), DatabaseError> {
-        let storage = crate::storage::new_test_storage().await;
-        {
-            let mut db = DataBaseBuilder::path(".").build_with_storage(storage.clone())?;
-            db.ddl("create table t (id int primary key, v timestamp default current_timestamp)")
-                .await?;
-        }
-
-        let mut db = DataBaseBuilder::path(".").build_with_storage(storage)?;
-        db.load(CatalogKind::Table("t".into())).await?;
-        db.run("insert into t (id) values (1)")
-            .await?
-            .done()
-            .await?;
-        let mut iter = db.run("select v from t").await?;
-        assert_eq!(
-            iter.next_tuple(|_, row| matches!(row[0], DataValue::Time64(..)))
-                .await?,
-            Some(true),
-        );
-        iter.done().await
     }
 
     #[cfg(not(feature = "async"))]
@@ -3023,66 +2440,6 @@ pub(crate) mod test {
         Ok(())
     }
 
-    #[test]
-    async fn test_group_concat_order_by_separator_distinct() -> Result<(), DatabaseError> {
-        let temp_dir = TempDir::new().expect("unable to create temporary working directory");
-        let mut database = DataBaseBuilder::path(temp_dir.path())
-            .build_in_memory()
-            .await?;
-        database
-            .ddl("create table gc (id int primary key, g int, b varchar(10), n int)")
-            .await?;
-        database
-            .run("insert into gc values (1, 1, 'x', 3), (2, 1, 'y', 1), (3, 1, 'z', 2), (4, 2, 'x', null), (5, 2, null, 5), (6, 2, 'x', 4)")
-            .await?
-            .done()
-            .await?;
-        for (sql, expected) in [
-            ("select group_concat(b separator '|') from gc", vec!["x|y|z|x|x"]),
-            ("select group_concat(b order by b desc) from gc", vec!["z,y,x,x,x"]),
-            ("select group_concat(b order by n separator '') from gc", vec!["yzxxx"]),
-            ("select group_concat(distinct b order by b separator ';') from gc", vec!["x;y;z"]),
-            ("select group_concat(b order by 1 desc) from gc", vec!["z,y,x,x,x"]),
-            (
-                "select g, group_concat(b order by id desc separator '-') from gc group by g order by g",
-                vec!["1|z-y-x", "2|x-x"],
-            ),
-            ("select group_concat(b order by n) from gc where false", vec!["NULL"]),
-            ("select group_concat(id, ':', b order by id) from gc", vec!["1:x,2:y,3:z,4:x,6:x"]),
-            ("select group_concat(distinct b, g order by 1 desc, 2) from gc", vec!["z1,y1,x1,x2"]),
-            ("select group_concat(b, n) from gc", vec!["x3,y1,z2,x4"]),
-        ] {
-            let mut iter = database.run(sql).await?;
-            let mut rows = Vec::new();
-            while let Some(row) = iter
-                .next_tuple(|_, tuple| {
-                    tuple
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join("|")
-                })
-                .await?
-            {
-                rows.push(row);
-            }
-            iter.done().await?;
-            let expected = expected.into_iter().map(str::to_string).collect::<Vec<_>>();
-            assert_eq!(rows, expected, "{sql}");
-        }
-        for sql in [
-            "select group_concat(b order by 2) from gc",
-            "select group_concat(b, n order by 3) from gc",
-            "select group_concat(b, n) over () from gc",
-            "select group_concat(b limit 1) from gc",
-            "select count(b order by b) from gc",
-            "select group_concat(b separator '|') over () from gc",
-        ] {
-            assert!(database.run(sql).await.is_err(), "{sql} should be rejected");
-        }
-        Ok(())
-    }
-
     /// use [CurrentDate](crate::function::current_date::CurrentDate) on this case
     #[test]
     async fn test_udf() -> Result<(), DatabaseError> {
@@ -3103,32 +2460,6 @@ pub(crate) mod test {
             Tuple::new(
                 None,
                 vec![DataValue::Date32(Local::now().num_days_from_ce())]
-            )
-        );
-        assert!(iter.next_tuple(|_, _| ()).await?.is_none());
-
-        Ok(())
-    }
-
-    #[test]
-    async fn test_nullif_and_ifnull_output_names() -> Result<(), DatabaseError> {
-        let temp_dir = TempDir::new().expect("unable to create temporary working directory");
-        let kite_sql = DataBaseBuilder::path(temp_dir.path())
-            .build_in_memory()
-            .await?;
-        let mut iter = kite_sql
-            .run("select nullif(1, 1), nullif(1, 2), ifnull(null, 3)")
-            .await?;
-
-        iter.schema(|schema| {
-            let names: Vec<_> = schema.iter().map(|column| column.name()).collect();
-            assert_eq!(names, ["nullif(1, 1)", "nullif(1, 2)", "ifnull(NULL, 3)"]);
-        });
-        assert_eq!(
-            next_tuple_owned(&mut iter).await?.unwrap(),
-            Tuple::new(
-                None,
-                vec![DataValue::Null, DataValue::Int32(1), DataValue::Int32(3)]
             )
         );
         assert!(iter.next_tuple(|_, _| ()).await?.is_none());
@@ -3182,30 +2513,26 @@ pub(crate) mod test {
             "SELECT * FROM onecolumn AS a(aid, x) JOIN empty AS b(bid, y) ON a.x = b.y",
         )?;
         let transaction = kite_sql.storage.transaction()?;
-        let catalog_ref = kite_sql.state.catalog();
-        let catalog = catalog_ref.view();
-        let arena_borrow = catalog.arena.borrow();
         let mut binder = Binder::new(
             BinderContext::new(
-                &arena_borrow.names,
-                &arena_borrow.tables,
-                &arena_borrow.views,
+                kite_sql.state.names(),
+                kite_sql.state.table_cache(),
+                kite_sql.state.view_cache(),
                 &transaction,
-                kite_sql.state.function_registry(),
-                #[cfg(feature = "parser")]
+                kite_sql.state.scala_functions(),
+                kite_sql.state.table_functions(),
+                kite_sql.state.aggregate_functions(),
                 kite_sql.state.dialect(),
             ),
             &[],
             None,
         );
-        let mut source_plan_arena = PlanArena::new(catalog.arena);
+        let mut source_plan_arena = PlanArena::new(kite_sql.state.table_arena());
         let source_plan = binder.bind(&stmt, &mut source_plan_arena)?;
         let (best_plan, best_plan_arena) =
             kite_sql
                 .state
-                .build_plan_in(catalog, [], &transaction, |binder, arena| {
-                    binder.bind(&stmt, arena)
-                })?;
+                .build_plan([], &transaction, |binder, arena| binder.bind(&stmt, arena))?;
 
         let join_plan = match source_plan.operator {
             Operator::Project(_) => source_plan.childrens.pop_only(),
@@ -3278,30 +2605,26 @@ pub(crate) mod test {
             "SELECT o.x, t.y FROM onecolumn o INNER JOIN twocolumn t ON (o.x=t.x AND t.y=53)",
         )?;
         let transaction = kite_sql.storage.transaction()?;
-        let catalog_ref = kite_sql.state.catalog();
-        let catalog = catalog_ref.view();
-        let arena_borrow = catalog.arena.borrow();
         let mut binder = Binder::new(
             BinderContext::new(
-                &arena_borrow.names,
-                &arena_borrow.tables,
-                &arena_borrow.views,
+                kite_sql.state.names(),
+                kite_sql.state.table_cache(),
+                kite_sql.state.view_cache(),
                 &transaction,
-                kite_sql.state.function_registry(),
-                #[cfg(feature = "parser")]
+                kite_sql.state.scala_functions(),
+                kite_sql.state.table_functions(),
+                kite_sql.state.aggregate_functions(),
                 kite_sql.state.dialect(),
             ),
             &[],
             None,
         );
-        let mut source_plan_arena = PlanArena::new(catalog.arena);
+        let mut source_plan_arena = PlanArena::new(kite_sql.state.table_arena());
         let source_plan = binder.bind(&stmt, &mut source_plan_arena)?;
         let (best_plan, best_plan_arena) =
             kite_sql
                 .state
-                .build_plan_in(catalog, [], &transaction, |binder, arena| {
-                    binder.bind(&stmt, arena)
-                })?;
+                .build_plan([], &transaction, |binder, arena| binder.bind(&stmt, arena))?;
 
         let join_plan = match source_plan.operator {
             Operator::Project(_) => source_plan.childrens.pop_only(),
@@ -3404,13 +2727,10 @@ pub(crate) mod test {
             "SELECT o.x, t.y FROM onecolumn o INNER JOIN twocolumn t ON (o.x=t.x AND t.y=53)",
         )?;
         let transaction = kite_sql.storage.transaction()?;
-        let catalog_ref = kite_sql.state.catalog();
-        let (best_plan, best_plan_arena) = kite_sql.state.build_plan_in(
-            catalog_ref.view(),
-            [],
-            &transaction,
-            |binder, arena| binder.bind(&stmt, arena),
-        )?;
+        let (best_plan, best_plan_arena) =
+            kite_sql
+                .state
+                .build_plan([], &transaction, |binder, arena| binder.bind(&stmt, arena))?;
         let join_plan = match best_plan.operator {
             Operator::Project(_) => best_plan.childrens.pop_only(),
             Operator::Join(_) => best_plan,
@@ -3571,6 +2891,114 @@ pub(crate) mod test {
                 plan,
                 "Projection [#0.a, #0.b, t1.a, t1.b, 9] [Project => (Sort Option: Follow)] LeftOuter Join Where (#0.a > 0) [NestLoopJoin => (Sort Option: None)] Projection [(t1.a) as (#0.a), (t1.b) as (#0.b)] [Project => (Sort Option: Follow)] TableScan t1 -> [t1.a, t1.b], Filter: (t1.b > 0) [SeqScan => (Sort Option: None)] Projection [t1.a, t1.b] [Project => (Sort Option: Follow)] TableScan t1 -> [t1.a, t1.b] [IndexScan By pk_index => ($3, +inf) => (Sort Option: OrderBy: (t1.a Asc Nulls Last) ignore_prefix_len: 0)]"
             );
+        }
+
+        Ok(())
+    }
+
+    /// A parameter whose type does not cast into the column type exactly still selects the
+    /// rows its predicate does: its index range holds every match and the Filter stays.
+    #[test]
+    async fn test_prepare_range_casts_parameter() -> Result<(), DatabaseError> {
+        let temp_dir = TempDir::new().expect("unable to create temporary working directory");
+        let mut kite_sql = DataBaseBuilder::path(temp_dir.path())
+            .build_in_memory()
+            .await?;
+        kite_sql
+            .ddl("create table t1 (a int primary key, b int)")
+            .await?;
+        let values = (-2..=1000).map(|a| format!("({a}, 0)")).collect::<Vec<_>>();
+        kite_sql
+            .run(format!("insert into t1 values {}", values.join(", ")))
+            .await?
+            .done()
+            .await?;
+        kite_sql.analyze("t1").await?;
+        let mut tx = kite_sql.new_transaction(false)?;
+
+        let double = |value: f64| (LogicalType::Double, DataValue::from(value));
+        let int = |value: i32| (LogicalType::Integer, DataValue::Int32(value));
+        let varchar = LogicalType::Varchar(None, crate::types::CharLengthUnits::Characters);
+        let (range, range_filter, filter) = ((true, false), (true, true), (false, true));
+        // (predicate, parameter, rows, (whether an index range, whether a Filter))
+        let cases = [
+            ("a = $1", int(1), vec![1], range),
+            ("a > $1 - 1 and a < 4", int(2), vec![2, 3], range),
+            ("a = $1", double(1.5), vec![], range_filter),
+            ("a > $1 and a < 4", double(1.5), vec![2, 3], range_filter),
+            ("a < $1 and a > -5", double(-1.5), vec![-2], range_filter),
+            ("a = $1 + 0.5", int(1), vec![], range_filter),
+            (
+                "a = $1",
+                (LogicalType::Bigint, DataValue::Int64(2)),
+                vec![2],
+                range_filter,
+            ),
+            // Out of the INT range or NaN, the greatest float: the range ends at MAX or MIN.
+            ("a = $1", double(1e10), vec![], range_filter),
+            (
+                "a < $1 and a > 998",
+                double(1e10),
+                vec![999, 1000],
+                range_filter,
+            ),
+            (
+                "a > $1 and a < 1",
+                double(-1e10),
+                vec![-2, -1, 0],
+                range_filter,
+            ),
+            ("a > $1", double(f64::NAN), vec![], range_filter),
+            (
+                "a < $1 and a > 998",
+                double(f64::NAN),
+                vec![999, 1000],
+                range_filter,
+            ),
+            (
+                "a < $1 + 0.5 and a > 998",
+                double(1e10),
+                vec![999, 1000],
+                range_filter,
+            ),
+            (
+                "a = $1",
+                (LogicalType::Bigint, DataValue::Int64(1 << 40)),
+                vec![],
+                range_filter,
+            ),
+            // Text does not keep the order of integers.
+            (
+                "a = $1",
+                (varchar, DataValue::from("1".to_string())),
+                vec![1],
+                filter,
+            ),
+        ];
+        for (predicate, (ty, value), expected, (is_range, is_filter)) in cases {
+            let sql = format!("select a from t1 where {predicate}");
+            for sql in [format!("explain {sql}"), sql] {
+                let mut statement = kite_sql.program_sql(&sql, &[(1, ty.clone())])?;
+                let mut iter = statement
+                    .execute(&mut tx, &[(1, value.clone().into())])
+                    .await?;
+                let mut rows = Vec::new();
+                while let Some(row) = next_tuple_owned(&mut iter).await? {
+                    match row.get(0) {
+                        Some(DataValue::Int32(value)) => rows.push(*value),
+                        Some(DataValue::Utf8 { value: plan, .. }) => assert_eq!(
+                            (plan.contains("IndexScan"), plan.contains("Filter")),
+                            (is_range, is_filter),
+                            "{plan}"
+                        ),
+                        row => panic!("unexpected row {row:?}"),
+                    }
+                }
+                iter.done().await?;
+                if !sql.starts_with("explain") {
+                    assert_eq!(rows, expected, "{predicate} with {value}");
+                }
+            }
         }
 
         Ok(())
@@ -3779,7 +3207,7 @@ pub(crate) mod test {
         let mut check_iter = kite_sql.run("select count(*) from t_multi_tx").await?;
         assert_eq!(
             next_values(&mut check_iter).await?.unwrap(),
-            vec![DataValue::Int32(2)]
+            vec![DataValue::Int64(2)]
         );
         check_iter.done().await?;
 
@@ -4050,8 +3478,12 @@ pub(crate) mod test {
             .unwrap()
             .to_string()
             .contains("recursion limit exceeded"));
+        let zero = DataBaseBuilder::path(".")
+            .parser_recursion_limit(0)
+            .build_in_memory()
+            .await?;
         assert!(matches!(
-            DataBaseBuilder::path(".").parser_recursion_limit(0).build_in_memory().await,
+            zero.prepare_all("select 1"),
             Err(DatabaseError::InvalidValue(message)) if message == "parser recursion limit must be >= 1"
         ));
         Ok(())
@@ -4152,10 +3584,12 @@ pub(crate) mod test {
         drop(snapshot);
         let mut reopened = DataBaseBuilder::path(&snapshot_path).build_optimistic()?;
         reopened.load(CatalogKind::Table("checkpoint_rows".into()))?;
+        let mut count = reopened.run("select count(*) from checkpoint_rows")?;
         assert_eq!(
-            read_single_i32(reopened.run("select count(*) from checkpoint_rows")?)?,
-            2
+            count.next_tuple(|_, row| row.clone())?.unwrap(),
+            vec![DataValue::Int64(2)]
         );
+        count.done()?;
         Ok(())
     }
 
@@ -4258,569 +3692,6 @@ pub(crate) mod test {
             )?,
             total as i32
         );
-
-        Ok(())
-    }
-
-    #[test]
-    async fn test_udf_default_ddl_operations() -> Result<(), DatabaseError> {
-        use crate::expression::function::scala::ScalarFunctionImpl;
-        use crate::expression::function::FunctionSummary;
-        use crate::planner::{ExprRef, MetaArena};
-        use crate::types::tuple::Input;
-        use std::sync::Arc;
-
-        #[derive(Debug)]
-        struct MyUdf {
-            summary: FunctionSummary,
-            return_type: LogicalType,
-        }
-
-        impl MyUdf {
-            fn new() -> Self {
-                Self {
-                    summary: FunctionSummary {
-                        name: "my_udf".into(),
-                        arg_types: vec![],
-                        persistence: crate::expression::function::PersistencePolicy::Durable,
-                    },
-                    return_type: LogicalType::Integer,
-                }
-            }
-        }
-
-        impl ScalarFunctionImpl for MyUdf {
-            fn eval(
-                &self,
-                _exprs: &[ExprRef],
-                _arena: &(dyn MetaArena + '_),
-                _tuples: Option<&dyn Input>,
-            ) -> Result<DataValue, DatabaseError> {
-                Ok(DataValue::Int32(42))
-            }
-
-            fn monotonicity(&self) -> Option<crate::expression::function::scala::FuncMonotonicity> {
-                None
-            }
-
-            fn return_type(&self) -> &LogicalType {
-                &self.return_type
-            }
-
-            fn summary(&self) -> &FunctionSummary {
-                &self.summary
-            }
-        }
-
-        let my_udf = Arc::new(MyUdf::new()) as Arc<dyn ScalarFunctionImpl>;
-
-        let temp_dir = TempDir::new().expect("unable to create temporary working directory");
-        let mut kite_sql = DataBaseBuilder::path(temp_dir.path())
-            .build_with_storage(crate::storage::new_test_storage().await)?;
-
-        kite_sql.load(CatalogKind::ScalarFunction(my_udf)).await?;
-
-        kite_sql
-            .ddl("CREATE TABLE t_udf (id int primary key, val int default my_udf(), v int)")
-            .await?;
-
-        kite_sql
-            .run("INSERT INTO t_udf (id, v) VALUES (1, 10)")
-            .await?
-            .done()
-            .await?;
-
-        let mut found_val = None;
-        {
-            let mut iter = kite_sql.run("SELECT val FROM t_udf WHERE id = 1").await?;
-            while let Some(val) = iter.next_tuple(|_, row| row.get(0).cloned()).await? {
-                found_val = val;
-            }
-            iter.done().await?;
-        }
-        assert_eq!(found_val, Some(DataValue::Int32(42)));
-
-        kite_sql.ddl("CREATE INDEX ix_v ON t_udf (v)").await?;
-        kite_sql.ddl("DROP INDEX ix_v ON t_udf").await?;
-        kite_sql
-            .ddl("ALTER TABLE t_udf ADD COLUMN val2 int default my_udf()")
-            .await?;
-        kite_sql.ddl("ALTER TABLE t_udf DROP COLUMN val2").await?;
-        kite_sql
-            .ddl("ALTER TABLE t_udf ALTER COLUMN val SET DEFAULT my_udf()")
-            .await?;
-        kite_sql
-            .ddl("ALTER TABLE t_udf ALTER COLUMN val DROP DEFAULT")
-            .await?;
-
-        Ok(())
-    }
-
-    #[cfg(feature = "lmdb")]
-    #[test]
-    fn test_lmdb_function_default_persistence() -> Result<(), DatabaseError> {
-        let temp_dir = TempDir::new().expect("unable to create temporary working directory");
-        let db_path = temp_dir.path();
-
-        {
-            let mut kite_sql = DataBaseBuilder::path(db_path).build_lmdb()?;
-            kite_sql.ddl("CREATE TABLE t_persist (id int primary key, d timestamp default current_timestamp, v int)")?;
-            kite_sql
-                .run("INSERT INTO t_persist (id, v) VALUES (1, 100)")?
-                .done()?;
-        }
-
-        {
-            let mut kite_sql = DataBaseBuilder::path(db_path).build_lmdb()?;
-            kite_sql.load(CatalogKind::Table("t_persist".to_string()))?;
-            kite_sql.ddl("CREATE INDEX ix_v ON t_persist (v)")?;
-            kite_sql
-                .ddl("ALTER TABLE t_persist ADD COLUMN d2 timestamp default current_timestamp")?;
-
-            kite_sql
-                .run("INSERT INTO t_persist (id, v) VALUES (2, 200)")?
-                .done()?;
-
-            let mut found_rows = Vec::new();
-            {
-                let mut iter = kite_sql.run("SELECT id, v, d, d2 FROM t_persist ORDER BY id")?;
-                while let Some(row) = iter
-                    .next_tuple(|_, row| {
-                        (
-                            row.get(0).cloned(),
-                            row.get(1).cloned(),
-                            row.get(2).cloned(),
-                            row.get(3).cloned(),
-                        )
-                    })
-                    .await?
-                {
-                    found_rows.push(row);
-                }
-                iter.done().await?;
-            }
-
-            assert_eq!(found_rows.len(), 2);
-
-            assert_eq!(found_rows[0].0, Some(DataValue::Int32(1)));
-            assert_eq!(found_rows[0].1, Some(DataValue::Int32(100)));
-            assert!(
-                matches!(found_rows[0].2, Some(DataValue::Time64(..))),
-                "Row 0 d should be timestamp: {:?}",
-                found_rows[0].2
-            );
-
-            assert_eq!(found_rows[1].0, Some(DataValue::Int32(2)));
-            assert_eq!(found_rows[1].1, Some(DataValue::Int32(200)));
-            assert!(
-                matches!(found_rows[1].2, Some(DataValue::Time64(..))),
-                "Row 1 d should be timestamp: {:?}",
-                found_rows[1].2
-            );
-            assert!(
-                matches!(found_rows[1].3, Some(DataValue::Time64(..))),
-                "Row 1 d2 should be timestamp: {:?}",
-                found_rows[1].3
-            );
-        }
-
-        Ok(())
-    }
-
-    #[cfg(feature = "lmdb")]
-    #[test]
-    fn test_function_default_cold_cache() -> Result<(), DatabaseError> {
-        let temp_dir = TempDir::new().expect("unable to create temporary working directory");
-        let db_path = temp_dir.path();
-
-        {
-            let mut kite_sql = DataBaseBuilder::path(db_path).build_lmdb()?;
-            kite_sql.ddl(
-                "CREATE TABLE t_cold (id int primary key, d timestamp default current_timestamp, v int)",
-            )?;
-            kite_sql
-                .run("INSERT INTO t_cold (id, v) VALUES (1, 10)")?
-                .done()?;
-        }
-
-        {
-            let mut kite_sql = DataBaseBuilder::path(db_path).build_lmdb()?;
-            kite_sql.load(CatalogKind::Table("t_cold".to_string()))?;
-
-            let mut found_val = None;
-            {
-                let mut iter = kite_sql.run("SELECT v FROM t_cold WHERE id = 1")?;
-                while let Some(val) = iter.next_tuple(|_, row| row.get(0).cloned()).await? {
-                    found_val = val;
-                }
-                iter.done().await?;
-            }
-            assert_eq!(found_val, Some(DataValue::Int32(10)));
-        }
-
-        Ok(())
-    }
-
-    #[cfg(feature = "parser")]
-    #[test]
-    fn test_unknown_dialect_error() -> Result<(), DatabaseError> {
-        let result = DataBaseBuilder::path(".").default_dialect("unknown");
-
-        assert!(result.is_err());
-        if let Err(err) = result {
-            assert!(matches!(err, DatabaseError::UnsupportedStmt(_)));
-        }
-
-        Ok(())
-    }
-
-    #[cfg(feature = "parser")]
-    #[test]
-    fn test_mysql_dialect_requires_registration() {
-        // Attempting to use MySQL dialect without registering it should give a clear error
-        let result = DataBaseBuilder::path(".").default_dialect("mysql");
-
-        assert!(result.is_err());
-        if let Err(DatabaseError::UnsupportedStmt(msg)) = result {
-            assert!(
-                msg.contains("unknown dialect") || msg.contains("mysql"),
-                "Error message should mention unknown dialect or mysql: {}",
-                msg
-            );
-        } else {
-            panic!("Expected UnsupportedStmt error for unregistered MySQL dialect");
-        }
-    }
-
-    #[cfg(all(feature = "parser", not(feature = "async")))]
-    #[test]
-    fn test_generic_dialect_rejects_mysql_comment_syntax() -> Result<(), DatabaseError> {
-        let database_generic = DataBaseBuilder::path(".").build_in_memory()?;
-
-        // Generic dialect should reject MySQL's `#` comment syntax
-        let generic_result = database_generic
-            .state
-            .prepare_all("SELECT 1 # MySQL comment");
-        assert!(
-            generic_result.is_err(),
-            "Generic dialect should reject MySQL # comments"
-        );
-
-        // Generic dialect should accept standard SQL comments
-        let generic_result2 = database_generic.state.prepare_all("SELECT 1 -- comment\n");
-        assert!(
-            generic_result2.is_ok(),
-            "Generic dialect should accept standard -- comments"
-        );
-
-        Ok(())
-    }
-
-    #[cfg(all(feature = "parser", not(feature = "async")))]
-    #[test]
-    fn test_dialect_rewrite_hook() -> Result<(), DatabaseError> {
-        use crate::dialect::SqlDialect;
-        use sqlparser::ast::Statement;
-        use std::sync::Arc;
-
-        #[derive(Debug)]
-        struct RewritingDialect {
-            inner: crate::dialect::GenericSqlDialect,
-        }
-
-        impl SqlDialect for RewritingDialect {
-            fn name(&self) -> &str {
-                "rewriting_test"
-            }
-
-            fn parser_dialect(&self) -> &dyn sqlparser::dialect::Dialect {
-                self.inner.parser_dialect()
-            }
-
-            fn rewrite(&self, stmt: &mut Statement) -> Result<(), DatabaseError> {
-                if let Statement::Query(query) = stmt {
-                    if let sqlparser::ast::SetExpr::Select(select) = query.body.as_mut() {
-                        for proj in &mut select.projection {
-                            if let sqlparser::ast::SelectItem::UnnamedExpr(
-                                sqlparser::ast::Expr::Value(val),
-                            ) = proj
-                            {
-                                if let sqlparser::ast::Value::Number(ref mut n, _) = &mut val.value
-                                {
-                                    if n == "42" {
-                                        *n = "99".to_string();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Ok(())
-            }
-        }
-
-        let database = DataBaseBuilder::path(".")
-            .register_dialect(Arc::new(RewritingDialect {
-                inner: crate::dialect::GenericSqlDialect::new(),
-            }))
-            .default_dialect("rewriting_test")?
-            .build_in_memory()?;
-
-        let mut result = database.run("SELECT 42")?;
-        let row = result.next_tuple(|_, row| row.clone())?.unwrap();
-        assert_eq!(row[0], DataValue::Int32(99));
-        result.done()?;
-
-        Ok(())
-    }
-
-    #[cfg(all(feature = "parser", feature = "lmdb"))]
-    #[test]
-    fn test_dialect_text_collation() -> Result<(), DatabaseError> {
-        use crate::dialect::SqlDialect;
-        use crate::types::collation::TextCollation;
-        use std::borrow::Cow;
-        use std::sync::Arc;
-
-        fn lower(text: &str) -> Cow<'_, str> {
-            if text.chars().any(char::is_uppercase) {
-                Cow::Owned(text.to_lowercase())
-            } else {
-                Cow::Borrowed(text)
-            }
-        }
-
-        #[derive(Debug)]
-        struct CaseFoldingDialect {
-            inner: crate::dialect::GenericSqlDialect,
-        }
-
-        impl SqlDialect for CaseFoldingDialect {
-            fn name(&self) -> &str {
-                "case_folding_test"
-            }
-
-            fn parser_dialect(&self) -> &dyn sqlparser::dialect::Dialect {
-                self.inner.parser_dialect()
-            }
-
-            fn text_collation(&self) -> Option<TextCollation> {
-                Some(TextCollation::new("lower", lower))
-            }
-
-            fn is_binary_collation(&self, name: &str) -> bool {
-                name.eq_ignore_ascii_case("bytes")
-            }
-        }
-
-        fn rows<S: Storage>(
-            database: &crate::db::Database<S>,
-            sql: &str,
-        ) -> Result<Vec<Vec<DataValue>>, DatabaseError> {
-            let mut iter = database
-                .run(sql)
-                .inspect_err(|err| eprintln!("{sql}: {err}"))?;
-            let mut rows = Vec::new();
-            while let Some(row) = iter.next_tuple(|_, row| row.take_values())? {
-                rows.push(row);
-            }
-            iter.done()?;
-            Ok(rows)
-        }
-        fn texts(rows: Vec<Vec<DataValue>>) -> Vec<String> {
-            rows.into_iter()
-                .map(|row| {
-                    row.iter()
-                        .map(|v| v.to_string())
-                        .collect::<Vec<_>>()
-                        .join(",")
-                })
-                .collect()
-        }
-        let open = |dir: &std::path::Path, folding: bool| {
-            let builder = DataBaseBuilder::path(dir);
-            if folding {
-                builder
-                    .register_dialect(Arc::new(CaseFoldingDialect {
-                        inner: crate::dialect::GenericSqlDialect::new(),
-                    }))
-                    .default_dialect("case_folding_test")?
-                    .build_lmdb()
-            } else {
-                builder.build_lmdb()
-            }
-        };
-
-        let temp_dir = TempDir::new().expect("unable to create temporary working directory");
-        // A table created byte-wise, before the collation.
-        {
-            let mut database = open(temp_dir.path(), false)?;
-            database.ddl("create table legacy(id varchar(10) primary key, n int)")?;
-            database
-                .run("insert into legacy values ('Smith', 1), ('smith', 2)")?
-                .done()?;
-        }
-
-        let mut database = open(temp_dir.path(), true)?;
-        database.load(CatalogKind::Table("legacy".to_string()))?;
-        database
-            .ddl("create table people(id int primary key, name varchar(20) unique, tag varchar(10) collate bytes)")?;
-        database
-            .run("insert into people values (1, 'Smith', 'a'), (2, 'jones', 'A')")?
-            .done()?;
-        // The unique key holds the folded name.
-        let err = database
-            .run("insert into people values (3, 'SMITH', 'b')")
-            .and_then(|iter| iter.done())
-            .unwrap_err();
-        assert!(matches!(err, DatabaseError::DuplicateUniqueValue), "{err}");
-        assert_eq!(
-            texts(rows(
-                &database,
-                "select id from people where name = 'SMITH'"
-            )?),
-            ["1"]
-        );
-        assert_eq!(
-            texts(rows(
-                &database,
-                "select id from people where name in ('JONES', 'x')"
-            )?),
-            ["2"]
-        );
-        assert_eq!(
-            texts(rows(&database, "select 'a' = 'A', 'B' > 'a'")?),
-            ["true,true"]
-        );
-        assert_eq!(
-            texts(rows(&database, "select name from people order by name")?),
-            ["jones", "Smith"]
-        );
-        // A byte-wise column compares and sorts by bytes.
-        assert_eq!(
-            texts(rows(&database, "select id from people where tag = 'a'")?),
-            ["1"]
-        );
-        assert_eq!(
-            texts(rows(&database, "select tag from people order by tag")?),
-            ["A", "a"]
-        );
-        assert_eq!(
-            texts(rows(
-                &database,
-                "select upper(name), count(*) from people group by upper(name) order by 1"
-            )?),
-            ["JONES,1", "SMITH,1"]
-        );
-        database.ddl("create table dup(id int primary key, t varchar(10))")?;
-        database
-            .run("insert into dup values (1, 'x'), (2, 'X'), (3, 'y')")?
-            .done()?;
-        assert_eq!(
-            texts(rows(&database, "select count(distinct t) from dup")?),
-            ["2"]
-        );
-        // The byte-wise table keeps both keys and still finds each row.
-        assert_eq!(
-            texts(rows(&database, "select n from legacy order by n")?),
-            ["1", "2"]
-        );
-        // Its key lookups stay byte-wise until the table is recreated.
-        assert_eq!(
-            texts(rows(&database, "select n from legacy where id = 'smith'")?),
-            ["2"]
-        );
-        drop(database);
-
-        // A table created under the collation is refused without it.
-        let mut database = open(temp_dir.path(), false)?;
-        database.load(CatalogKind::Table("people".to_string()))?;
-        let err = database
-            .run("select * from people")
-            .and_then(|iter| iter.done())
-            .unwrap_err();
-        assert!(err.to_string().contains("lower"), "{err}");
-
-        Ok(())
-    }
-
-    async fn run_to_end<S: Storage>(
-        db: &crate::db::Database<S>,
-        sql: &str,
-    ) -> Result<(), DatabaseError> {
-        db.run(sql).await?.done().await
-    }
-
-    #[test]
-    async fn test_update_rejects_null_in_not_null_column() -> Result<(), DatabaseError> {
-        let mut database = DataBaseBuilder::path(".").build_in_memory().await?;
-        database
-            .ddl("create table t_upd_nn(id int primary key, b int not null, c int)")
-            .await?;
-        database
-            .run("insert into t_upd_nn values (1, 1, 1), (2, 2, null)")
-            .await?
-            .done()
-            .await?;
-
-        for sql in [
-            "update t_upd_nn set b = null where id = 1",
-            "update t_upd_nn set b = c where id = 2",
-            "update t_upd_nn set b = c + null",
-        ] {
-            let err = run_to_end(&database, sql).await.unwrap_err();
-            assert!(
-                matches!(&err, DatabaseError::NotNull { column: Some(c), .. } if c == "b"),
-                "{sql}: {err}"
-            );
-        }
-        // The failed statements changed nothing; a nullable column still takes NULL.
-        database
-            .run("update t_upd_nn set c = null where id = 1")
-            .await?
-            .done()
-            .await?;
-        let mut iter = database
-            .run("select id, b, c from t_upd_nn order by id")
-            .await?;
-        let mut rows = Vec::new();
-        while let Some(row) = iter.next_tuple(|_, row| row.take_values()).await? {
-            rows.push(row);
-        }
-        iter.done().await?;
-        assert_eq!(
-            rows,
-            vec![
-                vec![DataValue::Int32(1), DataValue::Int32(1), DataValue::Null],
-                vec![DataValue::Int32(2), DataValue::Int32(2), DataValue::Null],
-            ]
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    async fn test_insert_rejects_duplicate_target_column() -> Result<(), DatabaseError> {
-        let mut database = DataBaseBuilder::path(".").build_in_memory().await?;
-        database
-            .ddl("create table t_ins_dup(id int primary key, a int, b int)")
-            .await?;
-
-        for sql in [
-            "insert into t_ins_dup (id, a, a) values (1, 1, 2)",
-            "insert into t_ins_dup (id, a, b, b) values (1, 1, 2, 3)",
-            "insert into t_ins_dup (id, a, a) select 1, 2, 3",
-        ] {
-            let err = run_to_end(&database, sql).await.unwrap_err();
-            assert!(
-                matches!(&err, DatabaseError::DuplicateTargetColumn(c) if c == "a" || c == "b"),
-                "{sql}: {err}"
-            );
-        }
-        let mut iter = database.run("select count(*) from t_ins_dup").await?;
-        let row = iter.next_tuple(|_, row| row.take_values()).await?.unwrap();
-        iter.done().await?;
-        assert_eq!(row, vec![DataValue::Int32(0)]);
 
         Ok(())
     }

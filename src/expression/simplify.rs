@@ -62,15 +62,13 @@ impl<A: MetaArena + ?Sized> ExprVisitorMut<A> for ConstantCalculator {
                 op,
                 left_expr,
                 right_expr,
-                ty: result_ty,
                 ..
             } => {
-                let ty = crate::expression::binary_eval_type(
-                    op,
+                let ty = LogicalType::max_logical_type(
                     &left_expr.return_type(arena),
                     &right_expr.return_type(arena),
-                    result_ty,
-                )?;
+                )?
+                .into_owned();
                 self.visit(left_expr, arena)?;
                 self.visit(right_expr, arena)?;
 
@@ -451,8 +449,9 @@ impl Simplify {
                     expr = *inner;
                     peeled = true;
                 }
-                // `-x op v` <=> `x flip(op) -v`. Negation is exact, but the
-                // binder casts unsigned operands to signed first, so skip them.
+                // `-x op v` <=> `x flip(op) -v`. Negation is exact. `bind_unary_op_expr`
+                // casts unsigned operands to a wider signed type, so bound SQL meets a
+                // TypeCast here and stops below; this check guards hand-built expressions.
                 ScalarExpression::Unary {
                     op: UnaryOperator::Minus,
                     expr: inner,

@@ -14,7 +14,7 @@
 
 use crate::catalog::view::View;
 use crate::catalog::{ColumnCatalog, ColumnRelation, TableId, TableMeta, TableName};
-use crate::db::{ScalaFunctions, TableFunctions};
+use crate::db::{AggFunctions, ScalaFunctions, TableFunctions};
 use crate::errors::DatabaseError;
 use crate::optimizer::core::cm_sketch::{CountMinSketchMeta, CountMinSketchPage};
 use crate::optimizer::core::histogram::Bucket;
@@ -24,14 +24,13 @@ use crate::optimizer::core::top_n::ColumnTopN;
 use crate::planner::MetaArena;
 use crate::serdes::{ReferenceDecodeContext, ReferenceSerialization};
 use crate::storage::StorageTransaction;
-use crate::types::collation;
-use crate::types::index::{Index, IndexId, IndexMeta, IndexType, INDEX_ID_LEN};
+use crate::types::index::{Index, IndexId, IndexMeta, IndexType, IndexValType, INDEX_ID_LEN};
 use crate::types::mapped::MappedScope;
 use crate::types::serialize::{BytesPool, TupleValueSerializableImpl};
 use crate::types::tuple::{Tuple, TupleId, TupleLike};
 use crate::types::value::{DataValue, IndexKeyMapping};
 use crate::types::{ColumnId, LogicalType};
-use std::borrow::{Borrow, Cow};
+use std::borrow::Borrow;
 use std::io::{Cursor, Read};
 use std::mem;
 use std::sync::LazyLock;
@@ -68,24 +67,6 @@ type TupleValueWriter<'a> = (
     &'a mut (dyn FnMut(&mut Bytes) -> Result<(), DatabaseError> + Send),
 );
 
-fn build_temporary_function_registry(
-    scala_functions: Option<&crate::db::ScalaFunctions>,
-    table_functions: Option<&crate::db::TableFunctions>,
-) -> Option<crate::function::registry::FunctionRegistry> {
-    if let (Some(sf), Some(tf)) = (scala_functions, table_functions) {
-        let mut registry = crate::function::registry::FunctionRegistry::new();
-        for func in sf.values() {
-            registry.load_scalar(func.clone());
-        }
-        for catalog in tf.values() {
-            registry.load_table(std::sync::Arc::new(catalog.clone()));
-        }
-        Some(registry)
-    } else {
-        None
-    }
-}
-
 #[derive(Default)]
 pub struct TableCodec {
     buffers: [Bytes; 2],
@@ -117,16 +98,6 @@ enum CodecType {
     Statistics,
     View,
     Tuple,
-    DisplayTypes,
-    Identity,
-    TextCollation,
-}
-
-/// The two identity keys of a table (see [`TableCodec::with_identity`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IdentitySlot {
-    Column,
-    Counter,
 }
 
 const INDEX_STATISTICS_TAG: u8 = b'i';
@@ -282,18 +253,6 @@ impl TableCodec {
                 out.extend_from_slice(&prefix);
                 out.push(b'3');
             }
-            CodecType::DisplayTypes => {
-                out.extend_from_slice(&prefix);
-                out.push(b'4');
-            }
-            CodecType::Identity => {
-                out.extend_from_slice(&prefix);
-                out.push(b'5');
-            }
-            CodecType::TextCollation => {
-                out.extend_from_slice(&prefix);
-                out.push(b'6');
-            }
             CodecType::Index => {
                 out.extend_from_slice(&prefix);
                 out.push(b'7');
@@ -355,9 +314,7 @@ impl TableCodec {
         lower.reserve(KEY_PREFIX_LEN_HINT + tuple_id.memcomparable_len_hint());
         Self::write_key_prefix(lower, CodecType::Tuple, prefix);
         lower.push(BOUND_MIN_TAG);
-        collation::with_raw_keys(!collation::folds_keys(table_id), || {
-            tuple_id.memcomparable_encode(lower)
-        })?;
+        tuple_id.memcomparable_encode(lower)?;
 
         if let Some((len_hint, write_value)) = tuple_value {
             value.reserve(len_hint + size_of::<u64>());
@@ -469,20 +426,10 @@ impl TableCodec {
         f(lower.as_slice(), upper.as_slice(), &mut self.bytes_pool).await
     }
 
-    /// Non-unique index key:
-    /// `{TableName}{INDEX_TAG}{BOUND_MIN_TAG}{IndexID}{BOUND_MIN_TAG}{DataValue...}{TupleId}`
+    /// Secondary index key:
+    /// `{TableId}{INDEX_TAG}{BOUND_MIN_TAG}{IndexID}{BOUND_MIN_TAG}{DataValue...}[{TupleId}]`
     ///
-    /// Unique index key:
-    /// `{TableName}{INDEX_TAG}{BOUND_MIN_TAG}{IndexID}{BOUND_MIN_TAG}{DataValue}`
-    ///
-    /// A unique key that contains a NULL also ends with `{TupleId}`, because NULL never equals
-    /// another key (MySQL and standard SQL), so any number of rows may hold it. Such keys are
-    /// read by prefix, not by an exact get.
-    ///
-    /// Caveat: unique entries containing a NULL that were written before this layout have no
-    /// `{TupleId}` suffix. Prefix reads still find them, but deleting or updating such a row
-    /// looks for the suffixed key and leaves the old entry behind, so rebuild unique indexes
-    /// that hold NULLs after upgrading.
+    /// Only a fully non-NULL unique key identifies one row without a `TupleId` suffix.
     pub async fn with_index<R, V: TupleLike + ?Sized>(
         &mut self,
         table_id: TableId,
@@ -495,8 +442,9 @@ impl TableCodec {
         {
             let prefix = table_id.to_be_bytes();
             let (lower, value) = self.slots_mut();
+            let prefix_len = |i: usize| index.key_types.get(i).and_then(|ty| ty.prefix_len);
             let values_len = (0..index.values.len())
-                .map(|i| index.values.value_at(i).memcomparable_len_hint())
+                .map(|i| index.values.value_at(i).index_key_len_hint(prefix_len(i)))
                 .sum::<usize>();
             let tuple_id_len = tuple_id.map_or(0, DataValue::memcomparable_len_hint);
             lower.reserve(
@@ -510,56 +458,30 @@ impl TableCodec {
             lower.push(BOUND_MIN_TAG);
             lower.extend_from_slice(&index.id.to_le_bytes());
             lower.push(BOUND_MIN_TAG);
-            collation::with_raw_keys(!collation::folds_keys(table_id), || {
-                for i in 0..index.values.len() {
-                    index.values.value_at(i).memcomparable_encode(lower)?;
-                }
-
-                if let Some(tuple_id) = tuple_id {
-                    if matches!(index.ty, IndexType::Normal | IndexType::Composite)
-                        || (matches!(index.ty, IndexType::Unique) && index_has_null(index.values))
-                    {
-                        tuple_id.memcomparable_encode(lower)?;
-                    }
-                }
-                Ok::<(), DatabaseError>(())
-            })?;
+            for i in 0..index.values.len() {
+                let value = index.values.value_at(i);
+                let truncated = value.truncate_index_key(prefix_len(i))?;
+                truncated
+                    .as_ref()
+                    .unwrap_or(value)
+                    .memcomparable_encode(lower)?;
+            }
 
             if let Some(tuple_id) = tuple_id {
-                // The row a key points to, as a scan of the table yields it: a primary key
-                // read back from a folded key is the collation key.
-                let tuple_id = if collation::folds_keys(table_id) {
-                    Self::key_text_of(tuple_id)
-                } else {
-                    Cow::Borrowed(tuple_id)
-                };
+                if matches!(index.ty, IndexType::Normal | IndexType::Composite)
+                    || index.is_unique_with_null()
+                {
+                    tuple_id.memcomparable_encode(lower)?;
+                }
+            }
+
+            if let Some(tuple_id) = tuple_id {
                 value.reserve(tuple_id.memcomparable_len_hint() + size_of::<u64>());
                 tuple_id.encode_reference_value(&mut *value)?;
                 value.extend_from_slice(&stamp.to_le_bytes());
             }
 
             f(lower.as_slice(), value.as_slice()).await
-        }
-    }
-
-    /// `value` with its text replaced by the collation key.
-    fn key_text_of(value: &DataValue) -> Cow<'_, DataValue> {
-        match value {
-            DataValue::Utf8 { value: text, .. } => match collation::text_key(text.as_str()) {
-                Cow::Borrowed(_) => Cow::Borrowed(value),
-                Cow::Owned(key) => Cow::Owned(DataValue::from(key)),
-            },
-            DataValue::Tuple(values)
-                if values.iter().any(|v| matches!(v, DataValue::Utf8 { .. })) =>
-            {
-                Cow::Owned(DataValue::Tuple(
-                    values
-                        .iter()
-                        .map(|v| Self::key_text_of(v).into_owned())
-                        .collect(),
-                ))
-            }
-            _ => Cow::Borrowed(value),
         }
     }
 
@@ -727,83 +649,6 @@ impl TableCodec {
         arena: &mut (impl MetaArena + ?Sized),
     ) -> Result<HistogramMeta, DatabaseError> {
         HistogramMeta::decode::<T, _, _>(&mut Cursor::new(bytes), None, arena)
-    }
-
-    /// Key: `{TableId}{DISPLAY_TYPES_TAG}{BOUND_MIN_TAG}`.
-    pub async fn with_display_types<R>(
-        &mut self,
-        table_id: TableId,
-        meta: Option<&crate::catalog::DisplayTypesMeta>,
-        arena: &(impl MetaArena + ?Sized),
-        f: impl AsyncFnOnce(&[u8], &[u8]) -> Result<R, DatabaseError>,
-    ) -> Result<R, DatabaseError> {
-        self.clear_buffers();
-        let (lower, value) = self.with_table_buffers(table_id, |lower, prefix, value| {
-            Self::write_key_prefix(lower, CodecType::DisplayTypes, prefix);
-            lower.push(BOUND_MIN_TAG);
-
-            if let Some(meta) = meta {
-                meta.encode(value, true, arena)?;
-            }
-
-            Ok((lower.clone(), value.clone()))
-        })?;
-
-        f(lower.as_slice(), value.as_slice()).await
-    }
-
-    /// Key: `{TableId}{TEXT_COLLATION_TAG}`, holding [`crate::catalog::TextCollationMeta`].
-    pub async fn with_text_collation<R>(
-        &mut self,
-        table_id: TableId,
-        f: impl AsyncFnOnce(&[u8]) -> Result<R, DatabaseError>,
-    ) -> Result<R, DatabaseError> {
-        self.clear_buffers();
-        let key = self.with_table_buffers(table_id, |key, prefix, _| {
-            Self::write_key_prefix(key, CodecType::TextCollation, prefix);
-            Ok(key.clone())
-        })?;
-
-        f(key.as_slice()).await
-    }
-
-    pub fn decode_display_types<T: StorageTransaction>(
-        bytes: &[u8],
-        arena: &mut (impl MetaArena + ?Sized),
-    ) -> Result<crate::catalog::DisplayTypesMeta, DatabaseError> {
-        crate::catalog::DisplayTypesMeta::decode::<T, _, _>(&mut Cursor::new(bytes), None, arena)
-    }
-
-    /// Key: `{TableId}{IDENTITY_TAG}{slot}`. The [`IdentitySlot::Column`] key holds the
-    /// identity column's id, the [`IdentitySlot::Counter`] key the next value to generate.
-    pub async fn with_identity<R>(
-        &mut self,
-        table_id: TableId,
-        slot: IdentitySlot,
-        f: impl AsyncFnOnce(&[u8]) -> Result<R, DatabaseError>,
-    ) -> Result<R, DatabaseError> {
-        self.clear_buffers();
-        let key = self.with_table_buffers(table_id, |key, prefix, _| {
-            Self::write_key_prefix(key, CodecType::Identity, prefix);
-            key.push(match slot {
-                IdentitySlot::Column => b'0',
-                IdentitySlot::Counter => b'1',
-            });
-            Ok(key.clone())
-        })?;
-
-        f(key.as_slice()).await
-    }
-
-    pub fn encode_identity_value(value: i128) -> [u8; 16] {
-        value.to_le_bytes()
-    }
-
-    pub fn decode_identity_value(bytes: &[u8]) -> Result<i128, DatabaseError> {
-        let bytes: [u8; 16] = bytes
-            .try_into()
-            .map_err(|_| DatabaseError::InvalidValue("malformed identity metadata".to_string()))?;
-        Ok(i128::from_le_bytes(bytes))
     }
 
     /// Key: `{TableName}{STATISTICS_TAG}{BOUND_MIN_TAG}{INDEX_ID}{INDEX_STATISTICS_TAG}{ROOT_TAG}`.
@@ -1059,22 +904,16 @@ impl TableCodec {
 
     pub fn decode_index_meta<T: StorageTransaction>(
         bytes: &[u8],
-        scala_functions: Option<&ScalaFunctions>,
-        table_functions: Option<&TableFunctions>,
         arena: &mut (impl MetaArena + ?Sized),
     ) -> Result<IndexMeta, DatabaseError> {
-        let temp_registry = build_temporary_function_registry(scala_functions, table_functions);
-        let mut context = temp_registry
-            .as_ref()
-            .map(|reg| ReferenceDecodeContext::<T>::with_functions(reg));
-        IndexMeta::decode::<T, _, _>(&mut Cursor::new(bytes), context.as_mut(), arena)
+        IndexMeta::decode::<T, _, _>(&mut Cursor::new(bytes), None, arena)
     }
 
     pub fn decode_index_into<M: IndexKeyMapping>(
         tuple: &mut Tuple,
         key: &[u8],
         value: &[u8],
-        ty: &LogicalType,
+        types: &[IndexValType],
         mapping: &M,
         with_pk: bool,
     ) -> Result<(), DatabaseError> {
@@ -1092,15 +931,11 @@ impl TableCodec {
         let start = TUPLE_KEY_PREFIX_LEN + INDEX_ID_LEN + KEY_BOUND_LEN;
         let bytes = key.get(start..).ok_or(DatabaseError::InvalidIndex)?;
         let mut reader = Cursor::new(bytes);
-        let types = match ty {
-            LogicalType::Tuple(types) => types.as_slice(),
-            ty => std::slice::from_ref(ty),
-        };
         tuple.values.clear();
         tuple
             .values
             .resize(mapping.target_len(types.len()), DataValue::Null);
-        for (index_pos, ty) in types.iter().enumerate() {
+        for (index_pos, IndexValType { ty, .. }) in types.iter().enumerate() {
             match mapping_value(&mut tuple.values, mapping, index_pos)? {
                 Some(target) => *target = DataValue::memcomparable_decode(&mut reader, ty)?,
                 None => DataValue::memcomparable_skip(&mut reader, ty)?,
@@ -1144,15 +979,10 @@ impl TableCodec {
 
     pub fn decode_column<T: StorageTransaction, R: Read>(
         reader: &mut R,
-        scala_functions: Option<&ScalaFunctions>,
-        table_functions: Option<&TableFunctions>,
         arena: &mut (impl MetaArena + ?Sized),
+        context: &mut ReferenceDecodeContext<'_, T>,
     ) -> Result<ColumnCatalog, DatabaseError> {
-        let temp_registry = build_temporary_function_registry(scala_functions, table_functions);
-        let mut context = temp_registry
-            .as_ref()
-            .map(|reg| ReferenceDecodeContext::<T>::with_functions(reg));
-        ColumnCatalog::decode::<T, R, _>(reader, context.as_mut(), arena)
+        ColumnCatalog::decode::<T, R, _>(reader, Some(context), arena)
     }
 
     pub fn decode_index_statistics<T: StorageTransaction>(
@@ -1257,12 +1087,18 @@ impl TableCodec {
 
     pub fn decode_view<T: StorageTransaction>(
         bytes: &[u8],
-        function_registry: &crate::function::registry::FunctionRegistry,
+        scala_functions: &ScalaFunctions,
+        table_functions: &TableFunctions,
+        aggregate_functions: &AggFunctions,
         arena: &mut (impl MetaArena + ?Sized),
     ) -> Result<View, DatabaseError> {
         let mut cursor = Cursor::new(bytes);
 
-        let mut context = ReferenceDecodeContext::<T>::with_functions(function_registry);
+        let mut context = ReferenceDecodeContext::<T>::with_functions(
+            scala_functions,
+            table_functions,
+            aggregate_functions,
+        );
         View::decode(&mut cursor, Some(&mut context), arena)
     }
 
@@ -1310,7 +1146,7 @@ mod tests {
     use crate::planner::{PlanArena, TableArenaCell};
     use crate::storage::table_codec::{Bytes, TableCodec};
     use crate::storage::TestTransaction;
-    use crate::types::index::{Index, IndexMeta, IndexType};
+    use crate::types::index::{Index, IndexMeta, IndexType, IndexValType};
     use crate::types::tuple::Tuple;
     use crate::types::value::{DataValue, OrderedMapping, TupleMappingRef, Utf8Type};
     use crate::types::LogicalType;
@@ -1364,13 +1200,13 @@ mod tests {
                 Ok((key.to_vec(), value.to_vec()))
             })
             .await?;
-        let index_ty = LogicalType::Tuple(vec![
-            LogicalType::Integer,
-            varchar.clone(),
-            varchar,
-            char_type,
-            LogicalType::Integer,
-        ]);
+        let index_ty: Vec<IndexValType> = vec![
+            LogicalType::Integer.into(),
+            varchar.clone().into(),
+            varchar.into(),
+            char_type.into(),
+            LogicalType::Integer.into(),
+        ];
         let mapping = TupleMappingRef::new(&[1, usize::MAX, usize::MAX, usize::MAX, 0], 2);
         let mut tuple = Tuple::new(None, Vec::with_capacity(8));
         let allocation = (tuple.values.as_ptr(), tuple.values.capacity());
@@ -1498,7 +1334,7 @@ mod tests {
             column_ids: vec![1],
             table_id: 0,
             pk_ty: LogicalType::Integer,
-            value_ty: LogicalType::Integer,
+            value_ty: vec![LogicalType::Integer.into()],
             name: "pk_c1".to_string(),
             ty: IndexType::PrimaryKey { is_multiple: false },
         };
@@ -1672,7 +1508,7 @@ mod tests {
             column_ids: vec![1],
             table_id: 0,
             pk_ty: LogicalType::Integer,
-            value_ty: LogicalType::Integer,
+            value_ty: vec![LogicalType::Integer.into()],
             name: "index_1".to_string(),
             ty: IndexType::PrimaryKey { is_multiple: false },
         };
@@ -1682,7 +1518,7 @@ mod tests {
             })?;
 
         assert_eq!(
-            TableCodec::decode_index_meta::<TestTransaction>(&bytes, None, None, &mut plan_arena)?,
+            TableCodec::decode_index_meta::<TestTransaction>(&bytes, &mut plan_arena)?,
             index_meta
         );
 
@@ -1701,40 +1537,6 @@ mod tests {
 
         assert_eq!(TableCodec::decode_index(&bytes)?, tuple_id);
 
-        Ok(())
-    }
-
-    #[test]
-    async fn test_table_codec_unique_index_null_key_has_tuple_id() -> Result<(), DatabaseError> {
-        async fn key(values: &[DataValue], tuple_id: i32) -> Result<Vec<u8>, DatabaseError> {
-            let index = Index::new(0, values, IndexType::Unique);
-            TableCodec::default()
-                .with_index(
-                    0,
-                    &index,
-                    Some(&DataValue::Int32(tuple_id)),
-                    async |key, _| Ok(key.to_vec()),
-                )
-                .await
-        }
-        let value = [DataValue::Int32(1)];
-        let null = [DataValue::Null];
-        let partial_null = [DataValue::Int32(1), DataValue::Null];
-
-        // A non-NULL unique key is the values alone, so two rows collide.
-        assert_eq!(key(&value, 1).await?, key(&value, 2).await?);
-        // A key with any NULL ends with the tuple id, so rows never collide,
-        // and the values-only key is a prefix of it.
-        for values in [&null[..], &partial_null[..]] {
-            let first = key(values, 1).await?;
-            let second = key(values, 2).await?;
-            assert_ne!(first, second);
-            let index = Index::new(0, values, IndexType::Unique);
-            let prefix = TableCodec::default()
-                .with_index(0, &index, None, async |key, _| Ok(key.to_vec()))
-                .await?;
-            assert!(first.starts_with(&prefix) && second.starts_with(&prefix));
-        }
         Ok(())
     }
 
@@ -1762,9 +1564,8 @@ mod tests {
         let mut cursor = Cursor::new(bytes);
         let decode_col = TableCodec::decode_column::<TestTransaction, _>(
             &mut cursor,
-            None,
-            None,
             &mut plan_arena,
+            &mut Default::default(),
         )?;
 
         assert_eq!(decode_col, expected_col);
@@ -1804,7 +1605,9 @@ mod tests {
 
         let mut table_codec = TableCodec::default();
         let table_state = build_t1_table().await?;
-        let function_registry = crate::function::registry::FunctionRegistry::new();
+        let scala_functions = Default::default();
+        let table_functions = Default::default();
+        let aggregate_functions = Default::default();
         let build_view = |name: &str, sql: &str| -> Result<(View, PlanArena<'_>), DatabaseError> {
             let mut plan_arena = PlanArena::new(&table_state.table_arena);
             let mut plan = table_state.plan_with_arena(sql, &mut plan_arena)?;
@@ -1830,7 +1633,9 @@ mod tests {
             let decoded = table_codec.with_view_value(0, &view, &plan_arena, |_, value| {
                 TableCodec::decode_view::<TestTransaction>(
                     value,
-                    &function_registry,
+                    &scala_functions,
+                    &table_functions,
+                    &aggregate_functions,
                     &mut decode_arena,
                 )
             })?;
@@ -1850,7 +1655,9 @@ mod tests {
             let decoded = table_codec.with_view_value(0, &view, &plan_arena, |_, value| {
                 TableCodec::decode_view::<TestTransaction>(
                     value,
-                    &function_registry,
+                    &scala_functions,
+                    &table_functions,
+                    &aggregate_functions,
                     &mut decode_arena,
                 )
             })?;
@@ -1870,7 +1677,9 @@ mod tests {
             let decoded = table_codec.with_view_value(0, &view, &plan_arena, |_, value| {
                 TableCodec::decode_view::<TestTransaction>(
                     value,
-                    &function_registry,
+                    &scala_functions,
+                    &table_functions,
+                    &aggregate_functions,
                     &mut decode_arena,
                 )
             })?;
@@ -1957,7 +1766,7 @@ mod tests {
                 column_ids: vec![],
                 table_id,
                 pk_ty: LogicalType::Integer,
-                value_ty: LogicalType::Integer,
+                value_ty: vec![LogicalType::Integer.into()],
                 name: format!("{index_id}_index"),
                 ty: IndexType::PrimaryKey { is_multiple: false },
             };
@@ -2268,8 +2077,3 @@ mod tests {
     }
 }
 // GRCOV_EXCL_STOP
-
-/// Whether any value of an index key is NULL.
-pub(crate) fn index_has_null<V: TupleLike + ?Sized>(values: &V) -> bool {
-    (0..values.len()).any(|i| values.value_at(i).is_null())
-}

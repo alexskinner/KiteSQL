@@ -17,13 +17,12 @@ use crate::errors::DatabaseError;
 use crate::expression::ScalarExpression;
 use crate::iter_ext::Itertools;
 use crate::planner::{ExprRef, MetaArena, PlanArena};
-use crate::types::index::{IndexMeta, IndexMetaRef, IndexType};
+use crate::types::index::{IndexMeta, IndexMetaRef, IndexType, IndexValType};
 use crate::types::serialize::TupleValueSerializableImpl;
 use crate::types::tuple::Schema;
 use crate::types::{ColumnId, LogicalType};
 use kite_sql_serde_macros::ReferenceSerialization;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::{slice, vec};
 
 pub type TableName = String;
@@ -43,73 +42,6 @@ pub struct TableCatalog {
     primary_keys: Vec<(usize, ColumnRef)>,
     primary_key_indices: Vec<usize>,
     primary_key_type: LogicalType,
-    /// Runtime-only field: declared column types for introspection (not serialized).
-    /// Loaded from separate DisplayTypesMeta when the table is loaded.
-    display_types: BTreeMap<ColumnId, Arc<str>>,
-    /// Runtime-only field: the table's identity column, whose omitted or NULL values are
-    /// generated from a per-table counter. Loaded from separate identity metadata.
-    identity: Option<ColumnId>,
-    /// Runtime-only field: the text collation the table was created under and its byte-wise
-    /// text columns. Loaded from separate text collation metadata.
-    text_collation: Option<TextCollationMeta>,
-}
-
-/// The text collation a table was created under: its primary key and index keys hold that
-/// collation's keys for text (see [`crate::types::collation`]), unless `raw_keys`.
-/// `binary_columns` are the text columns declared with a byte-wise collation, which compare
-/// byte-wise in expressions. A table with such a column in its primary key or a unique key
-/// keeps byte-wise keys (`raw_keys`), so that key stays unique by bytes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TextCollationMeta {
-    pub(crate) name: Arc<str>,
-    pub(crate) raw_keys: bool,
-    pub(crate) binary_columns: std::collections::BTreeSet<ColumnId>,
-}
-
-impl TextCollationMeta {
-    /// Whether the table's keys hold the collation's keys for text.
-    pub(crate) fn folds_keys(&self) -> bool {
-        !self.raw_keys
-    }
-
-    /// `{name length: u32 LE}{name}{raw keys: u8}{column id: u64 LE}...`
-    pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(5 + self.name.len() + 8 * self.binary_columns.len());
-        bytes.extend_from_slice(&(self.name.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(self.name.as_bytes());
-        bytes.push(self.raw_keys as u8);
-        for column_id in &self.binary_columns {
-            bytes.extend_from_slice(&column_id.to_le_bytes());
-        }
-        bytes
-    }
-
-    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, DatabaseError> {
-        let malformed = || DatabaseError::InvalidValue("malformed text collation metadata".into());
-        let len = bytes
-            .get(..4)
-            .and_then(|b| b.try_into().ok())
-            .map(u32::from_le_bytes)
-            .ok_or_else(malformed)? as usize;
-        let name = bytes
-            .get(4..4 + len)
-            .and_then(|b| std::str::from_utf8(b).ok())
-            .ok_or_else(malformed)?;
-        let raw_keys = match bytes.get(4 + len) {
-            Some(0) => false,
-            Some(1) => true,
-            _ => return Err(malformed()),
-        };
-        let (ids, tail) = bytes[5 + len..].as_chunks::<8>();
-        if !tail.is_empty() {
-            return Err(malformed());
-        }
-        Ok(Self {
-            name: name.into(),
-            raw_keys,
-            binary_columns: ids.iter().map(|b| ColumnId::from_le_bytes(*b)).collect(),
-        })
-    }
 }
 
 /// What a write needs of its table, worked out once when the statement is bound.
@@ -129,41 +61,6 @@ pub struct TableMeta {
     pub(crate) table_name: TableName,
     pub(crate) id: TableId,
     pub(crate) is_view: bool,
-}
-
-/// Separate metadata storing declared column types for introspection.
-/// Stored as optional per-table metadata in the catalog keyspace.
-#[derive(Debug, Clone, PartialEq, Eq, Default, ReferenceSerialization)]
-pub struct DisplayTypesMeta {
-    display_types: BTreeMap<ColumnId, Arc<str>>,
-}
-
-impl DisplayTypesMeta {
-    pub fn new() -> Self {
-        Self {
-            display_types: BTreeMap::new(),
-        }
-    }
-
-    pub fn set(&mut self, column_id: ColumnId, display_type: Arc<str>) {
-        self.display_types.insert(column_id, display_type);
-    }
-
-    pub fn remove(&mut self, column_id: &ColumnId) {
-        self.display_types.remove(column_id);
-    }
-
-    pub fn get(&self, column_id: &ColumnId) -> Option<&Arc<str>> {
-        self.display_types.get(column_id)
-    }
-
-    pub fn display_types(&self) -> &BTreeMap<ColumnId, Arc<str>> {
-        &self.display_types
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.display_types.is_empty()
-    }
 }
 
 impl TableCatalog {
@@ -308,6 +205,7 @@ impl TableCatalog {
         &mut self,
         name: String,
         column_ids: Vec<ColumnId>,
+        value_ty: Vec<IndexValType>,
         ty: IndexType,
         arena: &mut (impl MetaArena + ?Sized),
     ) -> Result<IndexMetaRef, DatabaseError> {
@@ -322,29 +220,11 @@ impl TableCatalog {
             .last()
             .map(|index| arena.index(*index).id + 1)
             .unwrap_or(0);
-        let pk_ty = self.primary_key_type.clone();
-
-        let mut val_tys = Vec::with_capacity(column_ids.len());
-        for column_id in column_ids.iter() {
-            let val_ty = self
-                .get_column_by_id(column_id)
-                .map(|(_, column)| arena.column(column))
-                .ok_or_else(|| DatabaseError::column_not_found(column_id.to_string()))?
-                .datatype()
-                .clone();
-            val_tys.push(val_ty)
-        }
-        let value_ty = if val_tys.len() == 1 {
-            val_tys.pop().unwrap()
-        } else {
-            LogicalType::Tuple(val_tys)
-        };
-
         let index = IndexMeta {
             id: index_id,
             column_ids,
             table_id: self.id,
-            pk_ty,
+            pk_ty: self.primary_key_type.clone(),
             value_ty,
             name,
             ty,
@@ -373,9 +253,6 @@ impl TableCatalog {
             primary_keys: vec![],
             primary_key_indices: Default::default(),
             primary_key_type: LogicalType::SqlNull,
-            display_types: BTreeMap::new(),
-            identity: None,
-            text_collation: None,
         };
         for col_catalog in columns.into_iter() {
             let _ = table_catalog.add_column(col_catalog, arena).unwrap();
@@ -383,70 +260,22 @@ impl TableCatalog {
         let (primary_keys, primary_key_indices) =
             Self::build_primary_keys(&table_catalog.column_refs, arena);
 
-        table_catalog.primary_key_type = Self::build_primary_key_type(&primary_keys, arena);
+        table_catalog.primary_key_type = Self::build_primary_key_type(&primary_keys, arena)?;
         table_catalog.primary_keys = primary_keys;
         table_catalog.primary_key_indices = primary_key_indices;
 
         Ok(table_catalog)
     }
 
-    pub(crate) fn get_display_type(&self, column_id: &ColumnId) -> Option<&Arc<str>> {
-        self.display_types.get(column_id)
-    }
-
-    pub(crate) fn set_display_type(&mut self, column_id: ColumnId, display_type: Arc<str>) {
-        self.display_types.insert(column_id, display_type);
-    }
-
-    pub(crate) fn load_display_types(&mut self, meta: DisplayTypesMeta) {
-        self.display_types = meta.display_types;
-    }
-
-    /// The identity column, if the table has one.
-    pub fn identity_column(&self) -> Option<ColumnId> {
-        self.identity
-    }
-
-    pub(crate) fn set_identity_column(&mut self, column_id: Option<ColumnId>) {
-        self.identity = column_id;
-    }
-
-    /// The text collation the table was created under; `None`: byte-wise keys.
-    pub fn text_collation(&self) -> Option<&TextCollationMeta> {
-        self.text_collation.as_ref()
-    }
-
-    pub(crate) fn set_text_collation(&mut self, meta: Option<TextCollationMeta>) {
-        self.text_collation = meta;
-    }
-
-    /// Whether text column `column_id` compares byte-wise (declared with a binary collation).
-    pub fn is_binary_text_column(&self, column_id: ColumnId) -> bool {
-        self.text_collation
-            .as_ref()
-            .is_some_and(|meta| meta.binary_columns.contains(&column_id))
-    }
-
-    pub(crate) fn collect_display_types(&self) -> DisplayTypesMeta {
-        DisplayTypesMeta {
-            display_types: self.display_types.clone(),
-        }
-    }
-
     fn build_primary_key_type(
         primary_keys: &[(usize, ColumnRef)],
         arena: &(impl MetaArena + ?Sized),
-    ) -> LogicalType {
-        if primary_keys.len() == 1 {
-            arena.column(primary_keys[0].1).datatype().clone()
-        } else {
-            LogicalType::Tuple(
-                primary_keys
-                    .iter()
-                    .map(|(_, column)| arena.column(*column).datatype().clone())
-                    .collect_vec(),
-            )
-        }
+    ) -> Result<LogicalType, DatabaseError> {
+        LogicalType::from_key_types(
+            primary_keys
+                .iter()
+                .map(|(_, column)| Ok(arena.column(*column).datatype().clone())),
+        )
     }
 
     pub(crate) fn reload<I, I2>(
@@ -476,7 +305,7 @@ impl TableCatalog {
         }
         let indexes = indexes.map(|index| arena.alloc_index(index)).collect();
         let (primary_keys, primary_key_indices) = Self::build_primary_keys(&column_refs, arena);
-        let primary_key_type = Self::build_primary_key_type(&primary_keys, arena);
+        let primary_key_type = Self::build_primary_key_type(&primary_keys, arena)?;
 
         Ok(TableCatalog {
             id,
@@ -488,9 +317,6 @@ impl TableCatalog {
             primary_keys,
             primary_key_indices,
             primary_key_type,
-            display_types: BTreeMap::new(),
-            identity: None,
-            text_collation: None,
         })
     }
 
@@ -508,20 +334,13 @@ impl TableCatalog {
             .collect_vec();
 
         source_arena.materialize_expressions_into_table_arena();
-        let mut table = Self::reload(
+        Self::reload(
             self.id,
             self.name.clone(),
             column_catalogs.into_iter(),
             index_metas.into_iter(),
             source_arena.table_arena_cell().borrow_mut(),
-        )?;
-
-        // Copy display types from source table
-        table.display_types = self.display_types.clone();
-        table.identity = self.identity;
-        table.text_collation = self.text_collation.clone();
-
-        Ok(table)
+        )
     }
 
     fn build_primary_keys(

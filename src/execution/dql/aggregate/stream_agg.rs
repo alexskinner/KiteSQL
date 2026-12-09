@@ -14,7 +14,8 @@
 
 use crate::errors::DatabaseError;
 use crate::execution::dql::aggregate::{
-    aggregate_arg, prepare_accumulators, update_accumulators, write_aggregate_output, Accumulator,
+    aggregate_row_args, push_accumulators, update_accumulators, write_aggregate_output,
+    Accumulator, AggArgs,
 };
 use crate::execution::{
     build_read, ExecBuilder, ExecContext, ExecNode, ExecutorNode, ReadExecutor,
@@ -37,6 +38,7 @@ pub struct StreamAggExecutor<'a> {
     in_group: bool,
     accs: Vec<Box<dyn Accumulator>>,
     carried: bool,
+    // `sum(a), group_concat(b, ';' ORDER BY c)` carries `[a, b, c]`.
     carried_args: Vec<DataValue>,
     input: ExecNode<'a>,
 }
@@ -81,6 +83,7 @@ impl<'a, T: StorageTransaction + 'a> ExecutorNode<'a, T> for StreamAggExecutor<'
         self.in_group = false;
         self.carried = false;
         self.carried_args.clear();
+        self.accs.clear();
         self.input.reset(arena, plan_arena).await
     }
 
@@ -90,11 +93,14 @@ impl<'a, T: StorageTransaction + 'a> ExecutorNode<'a, T> for StreamAggExecutor<'
         plan_arena: &mut ExecMetaArena<A>,
     ) -> Result<(), DatabaseError> {
         let len = self.groupby_exprs.len();
-        let registry = arena.function_registry();
         if mem::take(&mut self.carried) {
-            prepare_accumulators(&mut self.accs, self.agg_calls, plan_arena, registry)?;
-            for (acc, arg) in self.accs.iter_mut().zip(&self.carried_args) {
-                acc.update_value(arg)?;
+            prepare_accumulators(&mut self.accs, self.agg_calls, plan_arena)?;
+            let mut carried_args = self.carried_args.as_slice();
+            for (acc, expr) in self.accs.iter_mut().zip(self.agg_calls) {
+                let (args, rest) =
+                    carried_args.split_at(aggregate_row_args(*expr, plan_arena).count());
+                acc.update_value(&AggArgs::Values(args))?;
+                carried_args = rest;
             }
             arena.bytes_pool().recycle(&mut self.carried_args);
         }
@@ -122,7 +128,7 @@ impl<'a, T: StorageTransaction + 'a> ExecutorNode<'a, T> for StreamAggExecutor<'
 
             if !self.in_group {
                 self.in_group = true;
-                prepare_accumulators(&mut self.accs, self.agg_calls, plan_arena, registry)?;
+                prepare_accumulators(&mut self.accs, self.agg_calls, plan_arena)?;
                 update_accumulators(&mut self.accs, self.agg_calls, tuple, plan_arena)?;
             } else if self.group_keys[..len] == self.group_keys[len..] {
                 self.group_keys.truncate(len);
@@ -130,11 +136,13 @@ impl<'a, T: StorageTransaction + 'a> ExecutorNode<'a, T> for StreamAggExecutor<'
             } else {
                 let (tuple, pool) = arena.result_tuple_and_pool();
                 for expr in self.agg_calls {
-                    let arg = match aggregate_arg(*expr, tuple, plan_arena)? {
-                        Cow::Owned(arg) => arg,
-                        Cow::Borrowed(arg) => pool.clone_value(arg),
-                    };
-                    self.carried_args.push(arg);
+                    for arg in aggregate_row_args(*expr, plan_arena) {
+                        let arg = match plan_arena.expression(*arg).eval(plan_arena, Some(tuple))? {
+                            Cow::Owned(arg) => arg,
+                            Cow::Borrowed(arg) => pool.clone_value(arg),
+                        };
+                        self.carried_args.push(arg);
+                    }
                 }
                 self.carried = true;
                 // Draining the closed group's keys moves the row's keys to the front.
@@ -148,6 +156,20 @@ impl<'a, T: StorageTransaction + 'a> ExecutorNode<'a, T> for StreamAggExecutor<'
             }
         }
     }
+}
+
+fn prepare_accumulators(
+    accs: &mut Vec<Box<dyn Accumulator>>,
+    exprs: &[ExprRef],
+    arena: &(dyn MetaArena + '_),
+) -> Result<(), DatabaseError> {
+    if accs.is_empty() {
+        return push_accumulators(accs, exprs, arena);
+    }
+    for acc in accs {
+        acc.reset();
+    }
+    Ok(())
 }
 
 // GRCOV_EXCL_START
@@ -199,13 +221,15 @@ mod tests {
             distinct: false,
             kind: AggKind::Sum,
             args: vec![value],
+            order_by: Vec::new(),
             ty: LogicalType::Integer,
         });
         let count = plan_arena.alloc_expression(ScalarExpression::AggCall {
             distinct: false,
             kind: AggKind::Count,
             args: vec![value],
-            ty: LogicalType::Integer,
+            order_by: Vec::new(),
+            ty: LogicalType::Bigint,
         });
         let operator = AggregateOperator {
             groupby_exprs: vec![group],
@@ -230,8 +254,8 @@ mod tests {
                 .map(|mut row| row.take_values())
                 .collect::<Vec<_>>(),
             vec![
-                vec![30.into(), 2.into(), 1.into()],
-                vec![12.into(), 2.into(), 2.into()],
+                vec![30.into(), DataValue::Int64(2), 1.into()],
+                vec![12.into(), DataValue::Int64(2), 2.into()],
             ]
         );
         Ok(())

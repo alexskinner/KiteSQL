@@ -13,25 +13,13 @@
 // limitations under the License.
 
 use crate::catalog::table::DmlTable;
-use crate::planner::{fmt_table, Explain, ExprRef, MetaArena};
+use crate::planner::{fmt_table, Explain, MetaArena};
 use kite_sql_serde_macros::ReferenceSerialization;
 
 #[derive(Debug, PartialEq, Eq, Clone, Hash, ReferenceSerialization)]
 pub struct InsertOperator {
     pub(crate) table: DmlTable,
     pub is_overwrite: bool,
-    pub on_duplicate_key_update: Option<Vec<(usize, ExprRef)>>,
-    /// The table's identity column, whose omitted or NULL values the insert generates.
-    pub identity: Option<IdentityTarget>,
-    pub upsert_update_count: u64,
-}
-
-#[derive(Debug, PartialEq, Eq, Clone, Copy, Hash, ReferenceSerialization)]
-pub struct IdentityTarget {
-    /// Position of the identity column in the table's columns.
-    pub index: usize,
-    /// Whether an explicit 0 also generates a value (see `SqlDialect::identity_zero_generates`).
-    pub zero_generates: bool,
 }
 
 impl Explain for InsertOperator {
@@ -42,10 +30,6 @@ impl Explain for InsertOperator {
     ) -> std::fmt::Result {
         f.write_str("Insert ")?;
         fmt_table(self.table.table_id, arena, f)?;
-        write!(f, ", Is Overwrite: {}", self.is_overwrite)?;
-        if self.on_duplicate_key_update.is_some() {
-            f.write_str(", On Duplicate Key Update: enabled")?;
-        }
-        Ok(())
+        write!(f, ", Is Overwrite: {}", self.is_overwrite)
     }
 }

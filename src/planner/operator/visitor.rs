@@ -502,17 +502,6 @@ impl<'a, V: ExprVisitor<A>, A: MetaArena + ?Sized> OperatorVisitor<'a>
         Ok(())
     }
 
-    fn visit_insert(
-        &mut self,
-        op: &'a InsertOperator,
-        _children: &mut ChildrenVisit<'a>,
-    ) -> Result<(), DatabaseError> {
-        for (_, expr) in op.on_duplicate_key_update.iter().flatten() {
-            ExprVisitor::visit(self.visitor, *expr, self.arena)?;
-        }
-        Ok(())
-    }
-
     fn visit_update(
         &mut self,
         op: &'a UpdateOperator,
@@ -759,14 +748,10 @@ pub(crate) mod tests {
             Operator::Insert(InsertOperator {
                 table: crate::catalog::table::DmlTable::default(),
                 is_overwrite: false,
-                on_duplicate_key_update: None,
-                identity: None,
-                upsert_update_count: 0,
             }),
             Operator::Update(UpdateOperator {
                 table: crate::catalog::table::DmlTable::default(),
                 value_exprs: vec![(0, expr(15))],
-                target_table_offset: 0,
             }),
             Operator::Delete(DeleteOperator {
                 table_id: 0,
@@ -783,15 +768,12 @@ pub(crate) mod tests {
                 table_id: 0,
                 if_not_exists: false,
                 column: column.clone(),
-                display_type: None,
             }),
             Operator::ChangeColumn(ChangeColumnOperator {
                 table_id: 0,
                 old_column_name: "value".to_string(),
                 new_column_name: "value".to_string(),
                 data_type: LogicalType::Integer,
-                display_type_change:
-                    crate::planner::operator::alter_table::change_column::DisplayTypeChange::Keep,
                 default_change: DefaultChange::Set(expr(16)),
                 not_null_change: NotNullChange::NoChange,
             }),
@@ -803,16 +785,13 @@ pub(crate) mod tests {
             Operator::CreateTable(CreateTableOperator {
                 table_name: "t1".into(),
                 columns: vec![column],
+                composite_unique_keys: Vec::new(),
                 if_not_exists: false,
-                unique_constraints: Vec::new(),
-                index_constraints: Vec::new(),
-                display_types: std::collections::BTreeMap::new(),
-                identity: None,
-                binary_text_columns: Vec::new(),
             }),
             Operator::CreateIndex(CreateIndexOperator {
                 table_id: 0,
                 columns: vec![column_ref],
+                index_val_ty: vec![LogicalType::Integer.into()],
                 index_name: "idx".to_string(),
                 if_not_exists: false,
                 ty: IndexType::Normal,
@@ -826,11 +805,11 @@ pub(crate) mod tests {
                 or_replace: false,
             }),
             Operator::DropTable(DropTableOperator {
-                table_names: vec!["t1".into()],
+                table_name: "t1".into(),
                 if_exists: false,
             }),
             Operator::DropView(DropViewOperator {
-                view_names: vec!["v1".into()],
+                view_name: "v1".into(),
                 if_exists: false,
             }),
             Operator::DropIndex(DropIndexOperator {

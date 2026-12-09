@@ -20,7 +20,6 @@ pub(crate) mod hash;
 pub(crate) mod runs;
 #[cfg(feature = "spill")]
 pub(crate) mod spill;
-mod statement_undo_log;
 
 pub(crate) use ddl_apply::DDLApply;
 
@@ -29,6 +28,7 @@ use self::ddl::change_column::ChangeColumn;
 use self::dql::join::nested_loop_join::NestedLoopJoin;
 use self::dql::mark_apply::MarkApply;
 use self::dql::scalar_query_init::ScalarQueryInit;
+use crate::db::FunctionRegistries;
 use crate::errors::DatabaseError;
 use crate::execution::ddl::create_index::CreateIndex;
 use crate::execution::ddl::create_table::CreateTable;
@@ -78,6 +78,7 @@ use crate::planner::operator::join::JoinCondition;
 use crate::planner::operator::{Operator, PhysicalOption, PlanImpl};
 use crate::planner::MetaArena;
 use crate::planner::{ExecMetaArena, ExprRef, LogicalPlan, PlanArena, PlanKeeper};
+use crate::serdes::ReferenceDecodeContext;
 use crate::storage::table_codec::{Bytes, TableCodec};
 use crate::storage::{
     IndexIter, InnerIter, StorageTransaction, TableCache, TableIter, TupleIter, ViewIter,
@@ -663,11 +664,11 @@ pub(crate) type IterSlot = usize;
 
 #[derive(Default)]
 pub(crate) struct ExecBuffer {
-    pub(crate) result: ExecResult,
-    pub(crate) table_codec: TableCodec,
+    result: ExecResult,
+    table_codec: TableCodec,
     runtime_probe_stack: Vec<RuntimeIndexProbe>,
     restarting: bool,
-    pub(crate) bound_buffers: [Bytes; 2],
+    bound_buffers: [Bytes; 2],
     spare_iters: Option<SpareIters>,
 }
 
@@ -724,13 +725,11 @@ impl Drop for SpareIters {
 
 pub(crate) struct ExecArena<'a, 't, T: StorageTransaction + 'a> {
     table_cache: &'a TableCache,
-    pub(crate) transaction: TxnPtr<T>,
-    pub(crate) ddl_apply: Vec<DDLApply>,
+    functions: FunctionRegistries<'a>,
+    transaction: TxnPtr<T>,
+    ddl_apply: Vec<DDLApply>,
     recursive_input: Option<RecursiveInput>,
-    pub(crate) iters: Vec<StorageIter<'t, T>>,
-    function_registry: Option<&'a crate::function::registry::FunctionRegistry>,
-    statement_undo_log: statement_undo_log::StatementUndoLog,
-    enable_statement_undo: bool,
+    iters: Vec<StorageIter<'t, T>>,
     _lifetimes: PhantomData<&'t &'a ()>,
 }
 
@@ -792,13 +791,13 @@ impl<'t, T: StorageTransaction + 't> StorageIter<'t, T> {
 }
 
 pub(crate) struct ExecArenaLocalState<'b, 'a, 't, T: StorageTransaction + 'a> {
-    pub(crate) transaction: TxnPtr<T>,
+    transaction: TxnPtr<T>,
     pub(crate) table_codec: &'b mut TableCodec,
     pub(crate) bound_buffers: &'b mut [Bytes; 2],
     pub(crate) result: &'b mut ExecResult,
     pub(crate) plan_arena: &'b (dyn MetaArena + 'a),
     pub(crate) iters: &'b mut [StorageIter<'t, T>],
-    pub(crate) ddl_apply: &'b mut Vec<DDLApply>,
+    ddl_apply: &'b mut Vec<DDLApply>,
 }
 
 impl<'b, 'a, 't, T: StorageTransaction + 'a> ExecArenaLocalState<'b, 'a, 't, T> {
@@ -869,48 +868,25 @@ impl ExecBuffer {
 }
 
 impl<'a, 't, T: StorageTransaction + 'a> ExecArena<'a, 't, T> {
-    pub(crate) fn new(table_cache: &'a TableCache, transaction: &'t T) -> Self {
+    pub(crate) fn new(
+        table_cache: &'a TableCache,
+        functions: FunctionRegistries<'a>,
+        transaction: &'t T,
+    ) -> Self {
         Self {
             table_cache,
+            functions,
             transaction: TxnPtr(transaction as *const T as *mut T),
             ddl_apply: Vec::new(),
             recursive_input: None,
             iters: Vec::new(),
-            function_registry: None,
-            statement_undo_log: statement_undo_log::StatementUndoLog::new(),
-            enable_statement_undo: false,
             _lifetimes: PhantomData,
         }
-    }
-
-    pub(crate) fn with_statement_undo(mut self, enable: bool) -> Self {
-        self.enable_statement_undo = enable;
-        self
-    }
-
-    pub(crate) fn with_function_registry(
-        mut self,
-        registry: &'a crate::function::registry::FunctionRegistry,
-    ) -> Self {
-        self.function_registry = Some(registry);
-        self
     }
 
     pub(crate) fn with_iters(mut self, iters: Vec<StorageIter<'t, T>>) -> Self {
         self.iters = iters;
         self
-    }
-
-    pub(crate) fn undo_log(&mut self) -> &mut statement_undo_log::StatementUndoLog {
-        &mut self.statement_undo_log
-    }
-
-    pub(crate) fn clear_undo_log(&mut self) {
-        self.statement_undo_log.clear();
-    }
-
-    pub(crate) fn take_undo_log(&mut self) -> statement_undo_log::StatementUndoLog {
-        mem::take(&mut self.statement_undo_log)
     }
 
     pub(crate) fn release_iters(&mut self, buffer: Option<&mut ExecBuffer>) {
@@ -943,10 +919,9 @@ impl<'c, 'a, 't, T: StorageTransaction + 'a> ExecContext<'c, 'a, 't, T> {
         self.arena.table_cache
     }
 
-    pub(crate) fn function_registry(
-        &self,
-    ) -> Option<&'a crate::function::registry::FunctionRegistry> {
-        self.arena.function_registry
+    pub(crate) fn decode_context(&self) -> ReferenceDecodeContext<'a, T> {
+        let (scalar, table, aggregate) = self.arena.functions;
+        ReferenceDecodeContext::with_functions(scalar, table, aggregate)
     }
 
     pub(crate) fn iter_mut(&mut self, slot: IterSlot) -> &mut StorageIter<'t, T> {
@@ -973,14 +948,6 @@ impl<'c, 'a, 't, T: StorageTransaction + 'a> ExecContext<'c, 'a, 't, T> {
             iters: &mut self.arena.iters,
             ddl_apply: &mut self.arena.ddl_apply,
         }
-    }
-
-    pub(crate) fn undo_log(&mut self) -> &mut statement_undo_log::StatementUndoLog {
-        self.arena.undo_log()
-    }
-
-    pub(crate) fn should_record_undo(&self) -> bool {
-        self.arena.enable_statement_undo
     }
 
     pub(crate) fn push_runtime_probe(&mut self, value: RuntimeIndexProbe) {
@@ -1169,6 +1136,16 @@ impl<T> Clone for TxnPtr<T> {
 }
 
 impl<T> Copy for TxnPtr<T> {}
+
+impl<T> TxnPtr<T> {
+    pub(crate) fn new(ptr: *mut T) -> Self {
+        Self(ptr)
+    }
+
+    pub(crate) fn get(self) -> *mut T {
+        self.0
+    }
+}
 
 // SAFETY: see above; the pointer is only dereferenced as `&T` / `&mut T`.
 unsafe impl<T: Send + Sync> Send for TxnPtr<T> {}
@@ -1379,6 +1356,11 @@ pub(crate) fn build_write<'a, B: ExecBuilder>(
 #[maybe_async]
 mod test_utils {
     use super::*;
+    use crate::db::{AggFunctions, ScalaFunctions, TableFunctions};
+    use std::sync::LazyLock;
+
+    static EMPTY_FUNCTIONS: LazyLock<(ScalaFunctions, TableFunctions, AggFunctions)> =
+        LazyLock::new(Default::default);
 
     pub(crate) struct TestExecutor<'a, T: StorageTransaction + 'a> {
         root: ExecNode<'a>,
@@ -1412,7 +1394,8 @@ mod test_utils {
         E: ReadExecutor<'a>,
     {
         let mut buffer = ExecBuffer::default();
-        let mut arena = ExecArena::new(cache, transaction);
+        let functions = (&EMPTY_FUNCTIONS.0, &EMPTY_FUNCTIONS.1, &EMPTY_FUNCTIONS.2);
+        let mut arena = ExecArena::new(cache, functions, transaction);
         let root = <E as ReadExecutor<'a>>::into_executor(
             input,
             &mut ExecContext::new(&mut buffer, &mut arena),
@@ -1438,7 +1421,8 @@ mod test_utils {
         E: WriteExecutor<'a>,
     {
         let mut buffer = ExecBuffer::default();
-        let mut arena = ExecArena::new(cache, transaction);
+        let functions = (&EMPTY_FUNCTIONS.0, &EMPTY_FUNCTIONS.1, &EMPTY_FUNCTIONS.2);
+        let mut arena = ExecArena::new(cache, functions, transaction);
         let root = <E as WriteExecutor<'a>>::into_executor(
             input,
             &mut ExecContext::new(&mut buffer, &mut arena),
@@ -1506,7 +1490,12 @@ mod test {
         let storage = crate::storage::new_test_storage().await;
         let transaction = storage.transaction()?;
         let mut exec_buffer = ExecBuffer::default();
-        let mut exec_arena = ExecArena::new(&tables, &transaction);
+        let functions = (
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+        );
+        let mut exec_arena = ExecArena::new(&tables, functions, &transaction);
         let mut arena = ExecContext::new(&mut exec_buffer, &mut exec_arena);
         for base in [0, 10] {
             arena.buffer.result.tuple = TupleImpl::concat(

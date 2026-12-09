@@ -38,7 +38,7 @@ mod trim;
 mod vec;
 
 use crate::catalog::SourceId;
-
+use crate::db::{AggFunctions, ScalaFunctions, TableFunctions};
 use crate::errors::DatabaseError;
 use crate::planner::MetaArena;
 use crate::storage::StorageTransaction;
@@ -65,7 +65,9 @@ pub trait ReferenceSerialization {
 
 pub struct ReferenceDecodeContext<'a, T: StorageTransaction> {
     _transaction: PhantomData<&'a T>,
-    function_registry: Option<&'a crate::function::registry::FunctionRegistry>,
+    scala_functions: Option<&'a ScalaFunctions>,
+    table_functions: Option<&'a TableFunctions>,
+    aggregate_functions: Option<&'a AggFunctions>,
     sources: HashMap<SourceId, SourceId>,
 }
 
@@ -79,25 +81,37 @@ impl<'a, T: StorageTransaction> ReferenceDecodeContext<'a, T> {
     pub fn new() -> Self {
         Self {
             _transaction: PhantomData,
-            function_registry: None,
+            scala_functions: None,
+            table_functions: None,
+            aggregate_functions: None,
             sources: HashMap::new(),
         }
     }
 
     pub fn with_functions(
-        function_registry: &'a crate::function::registry::FunctionRegistry,
+        scala_functions: &'a ScalaFunctions,
+        table_functions: &'a TableFunctions,
+        aggregate_functions: &'a AggFunctions,
     ) -> Self {
         Self {
             _transaction: PhantomData,
-            function_registry: Some(function_registry),
+            scala_functions: Some(scala_functions),
+            table_functions: Some(table_functions),
+            aggregate_functions: Some(aggregate_functions),
             sources: HashMap::new(),
         }
     }
 
-    pub(crate) fn function_registry(
-        &self,
-    ) -> Option<&'a crate::function::registry::FunctionRegistry> {
-        self.function_registry
+    pub(crate) fn scala_functions(&self) -> Option<&'a ScalaFunctions> {
+        self.scala_functions
+    }
+
+    pub(crate) fn table_functions(&self) -> Option<&'a TableFunctions> {
+        self.table_functions
+    }
+
+    pub(crate) fn aggregate_functions(&self) -> Option<&'a AggFunctions> {
+        self.aggregate_functions
     }
 
     pub(crate) fn source_id(

@@ -24,12 +24,12 @@ use crate::types::LogicalType;
 impl<T: StorageTransaction, A: AsRef<[(usize, LogicalType)]>> Binder<'_, '_, T, A> {
     pub(crate) fn bind_drop_table(
         &mut self,
-        table_names: Vec<TableName>,
+        table_name: TableName,
         if_exists: bool,
     ) -> Result<LogicalPlan, DatabaseError> {
         Ok(LogicalPlan::new(
             Operator::DropTable(DropTableOperator {
-                table_names,
+                table_name,
                 if_exists,
             }),
             Childrens::None,

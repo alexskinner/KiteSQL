@@ -5,9 +5,9 @@ WASM_PACK ?= wasm-pack
 SQLLOGIC_PATH ?= tests/slt/**/*.slt
 SQLITE_LOGIC_PATH ?= tests/kitesql-testing/data/sqlite/**/*.slt
 # Every feature except `async`, which excludes the sync storages and bindings.
-SYNC_FEATURES ?= time,copy,decimal,macros,orm,parser,rocksdb,unsafe_txdb_checkpoint,lmdb,pprof,python,shell,spill,wasm
+SYNC_FEATURES ?= time,copy,decimal,macros,orm,parser,sqlite-parser,rocksdb,unsafe_txdb_checkpoint,lmdb,pprof,python,shell,spill,wasm
 # The async path with every feature it supports.
-ASYNC_FEATURES ?= async,time,copy,decimal,macros,orm,parser,spill
+ASYNC_FEATURES ?= async,time,copy,decimal,macros,orm,parser,sqlite-parser,spill
 SQLITE_LOGIC_ARGS ?=
 PYO3_PYTHON ?= /usr/bin/python3.12
 TPCC_MEASURE_TIME ?= 15
@@ -48,7 +48,7 @@ COVERAGE_REPORT_ARGS ?= --llvm --ignore-not-existing --keep-only 'src/**' --igno
 
 ## Run default Rust tests in the current environment (non-WASM).
 test:
-	$(CARGO) test --all --features spill
+	$(CARGO) test --all --features spill,sqlite-parser
 
 ## Run the same unit tests through the async path (`async` feature, SlateDB on an in-memory object store).
 test-async:
@@ -78,13 +78,13 @@ wasm-build:
 test-wasm:
 	$(WASM_PACK) test --node -- --features wasm --package kite_sql --lib
 
-## Run the sqllogictest harness against all .slt suites (core + MySQL by default).
+## Run the sqllogictest harness against the configured .slt suite.
 test-slt:
-	$(CARGO) run -p sqllogictest-test
+	$(CARGO) run -p sqllogictest-test -- --path '$(SQLLOGIC_PATH)'
 
 ## Run the sqllogictest suite through the async path, over SlateDB (in-memory object store).
 test-slt-async:
-	$(CARGO) run -p sqllogictest-test --no-default-features --features async
+	$(CARGO) run -p sqllogictest-test --no-default-features --features async -- --path '$(SQLLOGIC_PATH)'
 
 .PHONY: test-slt-sqlite
 
@@ -102,7 +102,7 @@ codecov:
 		rm -rf '$(COVERAGE_PROFILE_DIR)' '$(CODECOV_OUTPUT)'; \
 		mkdir -p '$(COVERAGE_PROFILE_DIR)'; \
 		CARGO_INCREMENTAL=0 RUSTFLAGS=\"$${RUSTFLAGS:-} $(COVERAGE_RUSTFLAGS)\" LLVM_PROFILE_FILE='$(COVERAGE_PROFILE_DIR)/kitesql-%p-%m.profraw' $(CARGO) test --all --features '$(COVERAGE_TEST_FEATURES)'; \
-		CARGO_INCREMENTAL=0 RUSTFLAGS=\"$${RUSTFLAGS:-} $(COVERAGE_RUSTFLAGS)\" LLVM_PROFILE_FILE='$(COVERAGE_PROFILE_DIR)/kitesql-%p-%m.profraw' $(CARGO) run -p sqllogictest-test; \
+		CARGO_INCREMENTAL=0 RUSTFLAGS=\"$${RUSTFLAGS:-} $(COVERAGE_RUSTFLAGS)\" LLVM_PROFILE_FILE='$(COVERAGE_PROFILE_DIR)/kitesql-%p-%m.profraw' $(CARGO) run -p sqllogictest-test -- --path '$(SQLLOGIC_PATH)'; \
 		$(GRCOV) . --binary-path \"$${CARGO_TARGET_DIR:-target}/debug\" -s . -t lcov $(COVERAGE_REPORT_ARGS) -o '$(CODECOV_OUTPUT)'"
 
 ## Generate a local HTML coverage report.
@@ -112,7 +112,7 @@ codecov-html:
 		rm -rf '$(COVERAGE_PROFILE_DIR)' '$(COVERAGE_HTML_DIR)'; \
 		mkdir -p '$(COVERAGE_PROFILE_DIR)' '$(COVERAGE_HTML_DIR)'; \
 		CARGO_INCREMENTAL=0 RUSTFLAGS=\"$${RUSTFLAGS:-} $(COVERAGE_RUSTFLAGS)\" LLVM_PROFILE_FILE='$(COVERAGE_PROFILE_DIR)/kitesql-%p-%m.profraw' $(CARGO) test --all --features '$(COVERAGE_TEST_FEATURES)'; \
-		CARGO_INCREMENTAL=0 RUSTFLAGS=\"$${RUSTFLAGS:-} $(COVERAGE_RUSTFLAGS)\" LLVM_PROFILE_FILE='$(COVERAGE_PROFILE_DIR)/kitesql-%p-%m.profraw' $(CARGO) run -p sqllogictest-test; \
+		CARGO_INCREMENTAL=0 RUSTFLAGS=\"$${RUSTFLAGS:-} $(COVERAGE_RUSTFLAGS)\" LLVM_PROFILE_FILE='$(COVERAGE_PROFILE_DIR)/kitesql-%p-%m.profraw' $(CARGO) run -p sqllogictest-test -- --path '$(SQLLOGIC_PATH)'; \
 		$(GRCOV) . --binary-path \"$${CARGO_TARGET_DIR:-target}/debug\" -s . -t html $(COVERAGE_REPORT_ARGS) -o '$(COVERAGE_HTML_DIR)'"
 	@echo "Coverage report: $(COVERAGE_HTML_DIR)/index.html"
 

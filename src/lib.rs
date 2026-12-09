@@ -117,18 +117,15 @@ compile_error!("features `python`, `shell` and `wasm` use the sync API and exclu
 #[cfg(all(feature = "spill", target_arch = "wasm32"))]
 compile_error!("feature `spill` is not supported on wasm32 targets");
 
+pub mod ast;
 pub mod binder;
 pub mod catalog;
 pub mod db;
-pub mod diagnostics;
 pub mod dialect;
 pub mod errors;
 pub mod execution;
 pub mod expression;
 mod function;
-pub mod identity;
-pub use function::pack::FunctionPack;
-pub use function::registry::FunctionRegistry;
 pub(crate) mod iter_ext;
 #[cfg(feature = "macros")]
 pub mod macros;
@@ -136,7 +133,6 @@ mod maybe_async;
 mod optimizer;
 #[cfg(feature = "orm")]
 pub mod orm;
-#[cfg(feature = "parser")]
 pub mod parser;
 pub mod planner;
 #[cfg(all(not(target_arch = "wasm32"), feature = "python"))]

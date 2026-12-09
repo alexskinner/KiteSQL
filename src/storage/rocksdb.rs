@@ -398,31 +398,6 @@ impl Storage for OptimisticRocksStorage {
             tx,
             snapshot: self.inner.snapshot(),
             statements: 0,
-            scala_functions: None,
-            table_functions: None,
-        })
-    }
-
-    fn transaction_with_functions(
-        &self,
-        isolation: TransactionIsolationLevel,
-        _read_only: bool,
-        scala_functions: Option<std::sync::Arc<crate::db::ScalaFunctions>>,
-        table_functions: Option<std::sync::Arc<crate::db::TableFunctions>>,
-    ) -> Result<Self::TransactionType<'_>, DatabaseError> {
-        self.validate_transaction_isolation(isolation)?;
-        let mut txn_opts = OptimisticTransactionOptions::default();
-        txn_opts.set_snapshot(true);
-        let tx = self
-            .inner
-            .transaction_opt(&write_options(self.config.sync), &txn_opts);
-        Ok(OptimisticRocksTransaction {
-            db: self.inner.as_ref(),
-            tx,
-            snapshot: self.inner.snapshot(),
-            statements: 0,
-            scala_functions,
-            table_functions,
         })
     }
 
@@ -469,31 +444,6 @@ impl Storage for RocksStorage {
             tx,
             snapshot: self.inner.snapshot(),
             statements: 0,
-            scala_functions: None,
-            table_functions: None,
-        })
-    }
-
-    fn transaction_with_functions(
-        &self,
-        isolation: TransactionIsolationLevel,
-        _read_only: bool,
-        scala_functions: Option<std::sync::Arc<crate::db::ScalaFunctions>>,
-        table_functions: Option<std::sync::Arc<crate::db::TableFunctions>>,
-    ) -> Result<Self::TransactionType<'_>, DatabaseError> {
-        self.validate_transaction_isolation(isolation)?;
-        let mut txn_opts = TransactionOptions::default();
-        txn_opts.set_snapshot(true);
-        let tx = self
-            .inner
-            .transaction_opt(&write_options(self.config.sync), &txn_opts);
-        Ok(RocksTransaction {
-            db: self.inner.as_ref(),
-            tx,
-            snapshot: self.inner.snapshot(),
-            statements: 0,
-            scala_functions,
-            table_functions,
         })
     }
 
@@ -556,8 +506,6 @@ pub struct OptimisticRocksTransaction<'db> {
     tx: rocksdb::Transaction<'db, OptimisticTransactionDB>,
     snapshot: SnapshotWithThreadMode<'db, OptimisticTransactionDB>,
     statements: u64,
-    scala_functions: Option<std::sync::Arc<crate::db::ScalaFunctions>>,
-    table_functions: Option<std::sync::Arc<crate::db::TableFunctions>>,
 }
 
 pub struct RocksTransaction<'db> {
@@ -565,8 +513,6 @@ pub struct RocksTransaction<'db> {
     tx: rocksdb::Transaction<'db, TransactionDB<rocksdb::MultiThreaded>>,
     snapshot: SnapshotWithThreadMode<'db, TransactionDB<rocksdb::MultiThreaded>>,
     statements: u64,
-    scala_functions: Option<std::sync::Arc<crate::db::ScalaFunctions>>,
-    table_functions: Option<std::sync::Arc<crate::db::TableFunctions>>,
 }
 
 extern "C" {
@@ -632,14 +578,6 @@ macro_rules! impl_transaction {
 
             fn next_statement_stamp(&mut self) -> Result<u64, DatabaseError> {
                 statement_stamp(self.db, &mut self.statements)
-            }
-
-            fn scala_functions(&self) -> Option<&$crate::db::ScalaFunctions> {
-                self.scala_functions.as_deref()
-            }
-
-            fn table_functions(&self) -> Option<&$crate::db::TableFunctions> {
-                self.table_functions.as_deref()
             }
 
             #[inline]
@@ -1028,10 +966,8 @@ mod test {
             &mut plan_arena,
             "test".to_string(),
             source_columns,
+            &[],
             false,
-            Vec::new(),
-            Vec::new(),
-            std::collections::BTreeMap::new(),
         )? {
             let table = table.transplant_to_table_arena(&plan_arena)?;
             names.insert_table(&mut table_cache, table);
@@ -1119,15 +1055,16 @@ mod test {
             .done()?;
         let transaction = kite_sql.storage.transaction()?;
 
-        let catalog_ref = kite_sql.state.catalog();
-        let catalog = catalog_ref.view();
-        let arena_borrow = catalog.arena.borrow();
         let table_name: TableName = "t1".to_string();
         let table = transaction
-            .table(&arena_borrow.names, &arena_borrow.tables, &table_name)?
+            .table(
+                kite_sql.state.names(),
+                kite_sql.state.table_cache(),
+                &table_name,
+            )?
             .unwrap()
             .clone();
-        let plan_arena = PlanArena::new(catalog.arena);
+        let plan_arena = PlanArena::new(kite_sql.state.table_arena());
         let index_meta = table
             .indexes()
             .copied()
@@ -1201,18 +1138,15 @@ mod test {
             .done()?;
         let transaction = kite_sql.storage.transaction().unwrap();
 
-        let catalog_ref = kite_sql.state.catalog();
-        let catalog = catalog_ref.view();
-        let arena_borrow = catalog.arena.borrow();
         let table = transaction
-            .table(&arena_borrow.names, &arena_borrow.tables, "t1")?
+            .table(kite_sql.state.names(), kite_sql.state.table_cache(), "t1")?
             .unwrap()
             .clone();
-        let plan_arena = PlanArena::new(catalog.arena);
+        let plan_arena = PlanArena::new(kite_sql.state.table_arena());
         {
             let deserializers = crate::storage::project_deserializers_for_test(
-                &arena_borrow.names,
-                &arena_borrow.tables,
+                kite_sql.state.names(),
+                kite_sql.state.table_cache(),
                 "t1",
                 &table.columns().cloned().collect::<Vec<_>>(),
                 &plan_arena,
@@ -1225,9 +1159,10 @@ mod test {
             let mut iter = transaction
                 .read_by_index(
                     &plan_arena,
-                    arena_borrow
-                        .names
-                        .table(&arena_borrow.tables, "t1")
+                    kite_sql
+                        .state
+                        .names()
+                        .table(kite_sql.state.table_cache(), "t1")
                         .unwrap()
                         .id(),
                     (Some(0), Some(1)),
@@ -1260,8 +1195,8 @@ mod test {
             let _ = columns.pop();
 
             let deserializers = crate::storage::project_deserializers_for_test(
-                &arena_borrow.names,
-                &arena_borrow.tables,
+                kite_sql.state.names(),
+                kite_sql.state.table_cache(),
                 "t1",
                 &columns,
                 &plan_arena,
@@ -1274,9 +1209,10 @@ mod test {
             let mut iter = transaction
                 .read_by_index(
                     &plan_arena,
-                    arena_borrow
-                        .names
-                        .table(&arena_borrow.tables, "t1")
+                    kite_sql
+                        .state
+                        .names()
+                        .table(kite_sql.state.table_cache(), "t1")
                         .unwrap()
                         .id(),
                     (Some(0), Some(1)),
@@ -1320,14 +1256,11 @@ mod test {
         kite_sql.load(CatalogKind::Table("t1".to_string()))?;
 
         let transaction = kite_sql.storage.transaction()?;
-        let catalog_ref = kite_sql.state.catalog();
-        let catalog = catalog_ref.view();
-        let arena_borrow = catalog.arena.borrow();
         let table = transaction
-            .table(&arena_borrow.names, &arena_borrow.tables, "t1")?
+            .table(kite_sql.state.names(), kite_sql.state.table_cache(), "t1")?
             .unwrap()
             .clone();
-        let plan_arena = PlanArena::new(catalog.arena);
+        let plan_arena = PlanArena::new(kite_sql.state.table_arena());
         let c1_column = table
             .get_column_by_name("c1")
             .ok_or_else(|| DatabaseError::column_not_found("c1"))?;
@@ -1342,8 +1275,8 @@ mod test {
             max: Bound::Excluded(DataValue::Int32(10).into()),
         }];
         let deserializers = crate::storage::project_deserializers_for_test(
-            &arena_borrow.names,
-            &arena_borrow.tables,
+            kite_sql.state.names(),
+            kite_sql.state.table_cache(),
             "t1",
             &[c1_column],
             &plan_arena,
@@ -1353,9 +1286,10 @@ mod test {
         let mapping = TupleMapping::cover(plan_arena.index(idx_c1), &deserializers, None);
         let mut iter = transaction.read_by_index(
             &plan_arena,
-            arena_borrow
-                .names
-                .table(&arena_borrow.tables, "t1")
+            kite_sql
+                .state
+                .names()
+                .table(kite_sql.state.table_cache(), "t1")
                 .unwrap()
                 .id(),
             (None, None),
@@ -1405,14 +1339,11 @@ mod test {
         kite_sql.load(CatalogKind::Table("t1".to_string()))?;
 
         let mut transaction = kite_sql.storage.transaction().unwrap();
-        let catalog_ref = kite_sql.state.catalog();
-        let catalog = catalog_ref.view();
-        let arena_borrow = catalog.arena.borrow();
         let table = transaction
-            .table(&arena_borrow.names, &arena_borrow.tables, "t1")?
+            .table(kite_sql.state.names(), kite_sql.state.table_cache(), "t1")?
             .unwrap()
             .clone();
-        let plan_arena = PlanArena::new(catalog.arena);
+        let plan_arena = PlanArena::new(kite_sql.state.table_arena());
         let columns_vec: Vec<_> = table.columns().cloned().collect();
         let a_cover_column = *columns_vec
             .iter()
@@ -1459,8 +1390,8 @@ mod test {
         ];
 
         let deserializers = crate::storage::project_deserializers_for_test(
-            &arena_borrow.names,
-            &arena_borrow.tables,
+            kite_sql.state.names(),
+            kite_sql.state.table_cache(),
             "t1",
             &reordered_columns,
             &plan_arena,
@@ -1477,9 +1408,10 @@ mod test {
         );
         let mut iter = transaction.read_by_index(
             &plan_arena,
-            arena_borrow
-                .names
-                .table(&arena_borrow.tables, "t1")
+            kite_sql
+                .state
+                .names()
+                .table(kite_sql.state.table_cache(), "t1")
                 .unwrap()
                 .id(),
             (None, None),
@@ -1510,8 +1442,8 @@ mod test {
         // An identity prefix projection still skips the remaining key fields;
         // omitted mapping must not widen the output back to the full index.
         let deserializers = crate::storage::project_deserializers_for_test(
-            &arena_borrow.names,
-            &arena_borrow.tables,
+            kite_sql.state.names(),
+            kite_sql.state.table_cache(),
             "t1",
             &[b_cover_column],
             &plan_arena,
@@ -1524,9 +1456,10 @@ mod test {
         let mapping = TupleMapping::cover(plan_arena.index(composite_index), &deserializers, None);
         let mut iter = transaction.read_by_index(
             &plan_arena,
-            arena_borrow
-                .names
-                .table(&arena_borrow.tables, "t1")
+            kite_sql
+                .state
+                .names()
+                .table(kite_sql.state.table_cache(), "t1")
                 .unwrap()
                 .id(),
             (None, None),
@@ -1572,8 +1505,8 @@ mod test {
         transaction.remove_tuple(&mut table_codec, 0, &target_pk)?;
 
         let deserializers = crate::storage::project_deserializers_for_test(
-            &arena_borrow.names,
-            &arena_borrow.tables,
+            kite_sql.state.names(),
+            kite_sql.state.table_cache(),
             "t1",
             &columns,
             &plan_arena,
@@ -1583,9 +1516,10 @@ mod test {
         let mapping = TupleMapping::cover(plan_arena.index(unique_index), &deserializers, None);
         let mut iter = transaction.read_by_index(
             &plan_arena,
-            arena_borrow
-                .names
-                .table(&arena_borrow.tables, "t1")
+            kite_sql
+                .state
+                .names()
+                .table(kite_sql.state.table_cache(), "t1")
                 .unwrap()
                 .id(),
             (Some(0), Some(1)),
@@ -1623,8 +1557,8 @@ mod test {
             .unwrap();
         let pk_columns = vec![a_cover_column];
         let deserializers = crate::storage::project_deserializers_for_test(
-            &arena_borrow.names,
-            &arena_borrow.tables,
+            kite_sql.state.names(),
+            kite_sql.state.table_cache(),
             "t1",
             &pk_columns,
             &plan_arena,
@@ -1637,9 +1571,10 @@ mod test {
         let mapping = TupleMapping::cover(plan_arena.index(pk_index), &deserializers, Some(&[0]));
         let mut iter = transaction.read_by_index(
             &plan_arena,
-            arena_borrow
-                .names
-                .table(&arena_borrow.tables, "t1")
+            kite_sql
+                .state
+                .names()
+                .table(kite_sql.state.table_cache(), "t1")
                 .unwrap()
                 .id(),
             (None, None),

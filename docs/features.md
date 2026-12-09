@@ -33,137 +33,6 @@ Built-in metacommands:
 
 run `cargo run --features="net"` to start service
 
-### SQL Dialects
-
-KiteSQL supports pluggable SQL dialects through the `SqlDialect` trait. By default, KiteSQL uses a generic SQL dialect, but you can register custom dialects to support database-specific syntax and type mappings.
-
-#### Using MySQL Dialect
-
-The `kite_sql_mysql` crate provides full MySQL dialect support:
-
-```rust,no_run
-use kite_sql::db::DataBaseBuilder;
-use kite_sql_mysql::MySqlBuilderExt;
-
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-let mut database = DataBaseBuilder::path(".")
-    .with_mysql()?
-    .build_in_memory()?;
-
-// Now you can use MySQL-specific types like MEDIUMTEXT
-database.ddl("CREATE TABLE users (id INT PRIMARY KEY, bio MEDIUMTEXT)")?;
-database.run("INSERT INTO users VALUES (1, 'bio')")?.done()?;
-# Ok(())
-# }
-```
-
-#### Writing Custom Dialects
-
-You can write your own dialect by implementing the `SqlDialect` trait:
-
-```rust,no_run
-use kite_sql::dialect::SqlDialect;
-use kite_sql::types::LogicalType;
-use kite_sql::errors::DatabaseError;
-use sqlparser::ast::DataType;
-use sqlparser::dialect::{Dialect as SqlParserDialect, GenericDialect};
-use std::sync::Arc;
-
-#[derive(Debug)]
-struct MyDialect {
-    parser: GenericDialect,
-}
-
-impl SqlDialect for MyDialect {
-    fn name(&self) -> &str {
-        "my_dialect"
-    }
-
-    fn parser_dialect(&self) -> &dyn SqlParserDialect {
-        &self.parser
-    }
-
-    // Map custom types to KiteSQL's logical types
-    fn map_data_type(
-        &self,
-        data_type: &DataType,
-    ) -> Option<Result<LogicalType, DatabaseError>> {
-        match data_type {
-            DataType::Custom(name, _) if name.0.len() == 1 => {
-                // Handle your custom types here
-                None
-            }
-            _ => None,
-        }
-    }
-}
-
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-// Register and use your dialect
-let my_dialect = Arc::new(MyDialect { parser: GenericDialect {} });
-let database = DataBaseBuilder::path(".")
-    .register_dialect(my_dialect)
-    .default_dialect("my_dialect")?
-    .build_in_memory()?;
-# Ok(())
-# }
-```
-
-The `map_data_type` hook is called first, allowing your dialect to handle types before falling back to the generic mapping. Return `Some(Ok(logical_type))` to map a type, `Some(Err(...))` to reject it with an error, or `None` to fall back to the default mapping.
-
-For dialects that want to preserve the original declared type name for introspection (e.g., `DESCRIBE` output), implement `map_column_type` instead, which returns a `ColumnTypeSpec` containing both the logical type and an optional display name:
-
-```rust
-fn map_column_type(
-    &self,
-    data_type: &DataType,
-) -> Option<Result<ColumnTypeSpec, DatabaseError>> {
-    match data_type {
-        DataType::Custom(name, _) if name.0.len() == 1 => {
-            // Return both logical type and display name
-            Some(Ok(ColumnTypeSpec::new(LogicalType::Varchar(None, CharLengthUnits::Characters))
-                .with_display("customtext")))
-        }
-        _ => None,
-    }
-}
-```
-
-The `map_column_type` hook takes precedence over `map_data_type`. By default, `map_column_type` wraps `map_data_type` with no display name.
-
-Two hooks let a dialect change numeric typing. `number_literal` reads a numeric literal's text and may return its value and type (for example an exact DECIMAL for `0.1`); `None` keeps the engine's reading. `arithmetic_return_type` may give the result type of `+ - * / %` for a pair of operand types. When it returns a DECIMAL with a scale, the operation is computed in DECIMAL (also for integer operands) and rounded half away from zero to that scale, once, at the end of a chain of such operations or comparisons. `None` keeps the engine's type.
-
-#### Text Collation
-
-By default text compares byte-wise. A dialect can return a `TextCollation` from `text_collation`: a name and a comparison-key function. Strings with equal keys are then equal, and strings order by their keys, in `=`, `<>`, `<`, `IN`, `BETWEEN`, `CASE`, `NULLIF`, `ORDER BY`, `GROUP BY`, `DISTINCT`, `UNION`, joins, `MIN`/`MAX` and unique keys:
-
-```rust,ignore
-use kite_sql::types::collation::TextCollation;
-use std::borrow::Cow;
-
-fn fold(text: &str) -> Cow<'_, str> {
-    Cow::Owned(text.to_lowercase())
-}
-
-impl SqlDialect for MyDialect {
-    // ...
-    fn text_collation(&self) -> Option<TextCollation> {
-        Some(TextCollation::new("my_ci", fold))
-    }
-
-    // Columns declared `COLLATE my_bin` compare byte-wise.
-    fn is_binary_collation(&self, name: &str) -> bool {
-        name.eq_ignore_ascii_case("my_bin")
-    }
-}
-```
-
-- A table created under a collation keeps the key in its primary key and index keys, so a unique key rejects `'SMITH'` next to `'Smith'` and a lookup for `'smith'` finds `'Smith'`. Such a table is marked with the collation's name, and a dialect with another collation (or none) refuses it. Index keys hold the key, not the text, so such a table never answers text columns from an index alone.
-- The key function must be stable and idempotent (`key(key(s)) == key(s)`): stored keys depend on it.
-- A table created without a collation keeps byte-wise keys: its key lookups and unique keys stay byte-wise until the table is recreated, while its other comparisons use the collation.
-- A column declared with a collation for which `is_binary_collation` holds compares byte-wise in comparisons, `IN`, `BETWEEN`, `ORDER BY` and `COUNT(DISTINCT …)`. A table with such a column in its primary key or a unique key keeps byte-wise keys.
-- The collation is per statement and per thread, like statement diagnostics: it is installed when the statement is prepared, and the statement runs on that thread.
-
 ### ORM Mapping: `features = ["orm"]`
 See [the ORM guide](../src/orm/README.md) for the full ORM guide, including:
 
@@ -299,16 +168,23 @@ substantially more work on large inputs.
 ### User-Defined Function: `features = ["macros"]`
 ```rust
 scala_function!(TestFunction::test(LogicalType::Integer, LogicalType::Integer) -> LogicalType::Integer => |v1: DataValue, v2: DataValue| {
-    let plus_binary_evaluator = EvaluatorFactory::binary_create(LogicalType::Integer, BinaryOperator::Plus)?;
-    let value = plus_binary_evaluator.binary_eval(&v1, &v2);
-
-    let plus_unary_evaluator = EvaluatorFactory::unary_create(LogicalType::Integer, UnaryOperator::Minus)?;
-    Ok(plus_unary_evaluator.unary_eval(&value))
+    let value = binary_create(Cow::Owned(LogicalType::Integer), BinaryOperator::Plus)?
+        .binary_eval(Cow::Owned(v1), &v2)?;
+    unary_create(Cow::Owned(LogicalType::Integer), UnaryOperator::Minus)?.unary_eval(&value)
 });
 
-let kite_sql = DataBaseBuilder::path("./data")
-    .register_scalar_function(TestFunction::new())
-    .build()?;
+let mut kite_sql = DataBaseBuilder::path("./data").build_rocksdb()?;
+kite_sql.load(CatalogKind::ScalarFunction(TestFunction::new()))?;
+```
+
+A trailing `, ...` lets the last parameter repeat one or more times, and the closure then
+receives every argument in one `Vec<DataValue>`. A `LogicalType::Any` parameter accepts an
+argument of any type and passes it uncast.
+```rust
+// count_non_null(value, ...): how many arguments, of any type, are not NULL
+scala_function!(CountNonNull::count_non_null(LogicalType::Any, ...) -> LogicalType::Integer => |values: Vec<DataValue>| {
+    Ok(DataValue::Int32(values.iter().filter(|value| !value.is_null()).count() as i32))
+});
 ```
 
 ### User-Defined Table Function: `features = ["macros"]`
@@ -317,110 +193,14 @@ table_function!(MyTableFunction::test_numbers(LogicalType::Integer) -> [c1: Logi
     let num = v1.i32().unwrap();
 
     Ok(Box::new((0..num)
-        .into_iter()
-        .map(|i| Ok(Tuple::new(
-            None,
-            vec![
-                DataValue::Int32(i),
-                DataValue::Int32(i),
-            ]
-        )))) as TableFunctionIter)
+        .map(|i| Ok(Tuple::new(None, vec![
+            DataValue::Int32(i),
+            DataValue::Int32(i),
+        ])))) as TableFunctionIter)
 }));
-let kite_sql = DataBaseBuilder::path("./data")
-   .register_table_function(MyTableFunction::new())
-   .build()?;
-```
 
-### User-Defined Aggregate Function (UDAF)
-
-UDAFs are registered through `DataBaseBuilder::register_aggregate_function`. Implement `AggregateFunctionImpl` for metadata (name, argument types, output type) and `Accumulator` for stateful aggregation logic.
-
-**Name-clash policy**: A registered UDAF with the same name as a built-in aggregate (e.g. `sum`, `count`) overrides the built-in, following the same policy as scalar functions.
-
-```rust
-use kite_sql::db::DataBaseBuilder;
-use kite_sql::expression::agg_function::{AggregateFunctionImpl, Accumulator, AggKind};
-use kite_sql::types::value::DataValue;
-use kite_sql::types::LogicalType;
-use std::sync::Arc;
-
-/// Example UDAF that multiplies values instead of summing them
-struct ProductAggregate {
-    arg_type: LogicalType,
-}
-
-impl ProductAggregate {
-    fn new(arg_type: LogicalType) -> Arc<Self> {
-        Arc::new(Self { arg_type })
-    }
-}
-
-impl AggregateFunctionImpl for ProductAggregate {
-    fn kind(&self) -> AggKind {
-        // Return AggKind::Udf with name and argument types
-        AggKind::Udf(kite_sql::binder::AggFnId {
-            name: "product".to_string(),
-            arg_types: vec![self.arg_type.clone()],
-        })
-    }
-
-    fn arg_types(&self) -> &[LogicalType] {
-        std::slice::from_ref(&self.arg_type)
-    }
-
-    fn output_type(&self) -> &LogicalType {
-        &self.arg_type
-    }
-
-    fn create_accumulator(&self) -> Result<Box<dyn Accumulator>, kite_sql::errors::DatabaseError> {
-        Ok(Box::new(ProductAccumulator {
-            product: DataValue::Int32(1),
-            has_values: false,
-        }))
-    }
-}
-
-/// Accumulator holds mutable state for one group
-struct ProductAccumulator {
-    product: DataValue,
-    has_values: bool,
-}
-
-impl Accumulator for ProductAccumulator {
-    fn update_value(&mut self, values: &[DataValue]) -> Result<(), kite_sql::errors::DatabaseError> {
-        if let Some(value) = values.get(0) {
-            if !value.is_null() {
-                if self.has_values {
-                    self.product = self.product.binary_op(value, &kite_sql::expression::BinaryOperator::Multiply)?;
-                } else {
-                    self.product = value.clone();
-                    self.has_values = true;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn evaluate(&self) -> Result<DataValue, kite_sql::errors::DatabaseError> {
-        if self.has_values {
-            Ok(self.product.clone())
-        } else {
-            Ok(DataValue::Null)
-        }
-    }
-
-    fn merge(&mut self, _other: &dyn Accumulator) -> Result<(), kite_sql::errors::DatabaseError> {
-        // Currently unused: no spill/parallel/distributed aggregation in place
-        unimplemented!("merge is not yet used")
-    }
-}
-
-let database = DataBaseBuilder::path("./data")
-    .register_aggregate_function(ProductAggregate::new(LogicalType::Integer))
-    .build()?;
-
-// Use the UDAF in SQL
-let mut iter = database.run("SELECT product(value) FROM my_table")?;
+let mut kite_sql = DataBaseBuilder::path("./data").build_rocksdb()?;
+kite_sql.load(CatalogKind::TableFunction(MyTableFunction::new()))?;
 ```
 
 ### Optimizer
@@ -434,6 +214,7 @@ let mut iter = database.run("SELECT product(value) FROM my_table")?;
 - Pessimistic (Default)
 - Optimistic
 - Isolation level: repeatable read; every statement in a transaction reads the snapshot taken when it began
+- SQL transaction control through `Database::session()`: `BEGIN`/`START TRANSACTION`, `COMMIT` and `ROLLBACK` as statements; nested `BEGIN` follows the dialect, and `SET autocommit` is accepted by a dialect that parses it (`SqlParser::with_set_autocommit()`)
 
 ### Checkpoint
 KiteSQL exposes checkpoint as a storage capability rather than a full backup workflow. A checkpoint only creates a consistent local snapshot directory; compressing, uploading, retaining, and pruning backups should stay in application code.
@@ -474,6 +255,7 @@ If `unsafe_txdb_checkpoint` is not enabled, `build_rocksdb()` returns an explici
 - Unique
 - Normal
 - Composite
+- Prefix: `col(n)` in `UNIQUE` constraints and `CREATE INDEX` indexes the first `n` characters of a string or the first `n` bytes of a binary value. Other types and primary key prefixes are rejected. Prefix indexes cannot cover queries; equality candidates are checked against the full row.
 
 ### Supports multiple primary key types
 - Tinyint
@@ -493,9 +275,6 @@ If `unsafe_txdb_checkpoint` is not enabled, `build_rocksdb()` returns an explici
 - Rollback (Server only)
 - Create
     - [x] Table
-      - Identity column: `GENERATED BY DEFAULT AS IDENTITY [(START WITH n)]` generates values
-        omitted or given as NULL from a persisted per-table counter that moves past explicit
-        values; `TRUNCATE` restarts it
     - [x] Index: Unique\Normal\Composite
     - [x] View
 - Drop
@@ -576,3 +355,93 @@ If `unsafe_txdb_checkpoint` is not enabled, `build_rocksdb()` returns an explici
 - Time
 - TimeStamp
 - Tuple
+
+### Custom SQL Dialects
+
+KiteSQL supports pluggable SQL dialects through the `SqlDialect` trait. A dialect parses SQL text into KiteSQL's own syntax tree (`kite_sql::ast`), so it may use any parser, and customizes how statements are typed. A `Database` parses and binds statements with its current dialect. The default is `GenericSqlDialect`, the standard behaviour, which parses with sqlparser and needs the `parser` feature.
+
+#### Using a Custom Dialect
+
+With the `sqlite-parser` feature, `SqliteDialect` parses SQLite syntax with SQLite's own grammar (`sqlite3-parser`); statements still run with KiteSQL's semantics, and SQLite syntax KiteSQL does not support is rejected.
+
+Pass a dialect type to the builder when it is fixed at compile time:
+
+```rust
+use kite_sql::db::DataBaseBuilder;
+
+let db = DataBaseBuilder::path("./my_db")
+    .dialect(MyDialect::new())
+    .build_rocksdb()?;
+```
+
+To pick the dialect at runtime, for example from configuration, opt in to `DynDialect`. It starts with the generic dialect registered and current, and forwards every hook to the current one:
+
+```rust
+use kite_sql::db::DataBaseBuilder;
+use kite_sql::dialect::DynDialect;
+
+let mut dialect = DynDialect::new();
+dialect.register(MyDialect::new());
+assert!(dialect.switch("my_dialect"));
+
+let db = DataBaseBuilder::path("./my_db")
+    .dialect(dialect)
+    .build_rocksdb()?;
+```
+
+After opening a database with `DynDialect`, use `db.switch_dialect(name)` with mutable access to select another registered dialect for subsequent statements.
+
+#### Implementing a Custom Dialect
+
+Implement the `SqlDialect` trait to customize behavior. A dialect built on sqlparser can parse with `kite_sql::parser::generic::SqlParser`, map its own data types through `DataTypeMapper`, and rewrite the returned statements:
+
+```rust
+use kite_sql::ast::Statement;
+use kite_sql::dialect::SqlDialect;
+use kite_sql::errors::DatabaseError;
+use kite_sql::parser::generic::{DataTypeMapper, SqlParser};
+use kite_sql::types::LogicalType;
+use sqlparser::ast::DataType;
+use sqlparser::dialect::GenericDialect;
+
+#[derive(Debug)]
+struct MyDialect;
+
+// Optional: map custom data types
+impl DataTypeMapper for MyDialect {
+    fn map_data_type(&self, data_type: &DataType) -> Option<Result<LogicalType, DatabaseError>> {
+        match data_type {
+            DataType::Custom(name, _) if name.to_string() == "MY_TYPE" => {
+                Some(Ok(LogicalType::Integer))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl SqlDialect for MyDialect {
+    fn name(&self) -> &str {
+        "my_dialect"
+    }
+
+    fn parse(&self, sql: &str) -> Result<Vec<Statement>, DatabaseError> {
+        let statements = SqlParser::new(&GenericDialect {})
+            .with_type_mapper(self)
+            .parse(sql)?;
+        // Optional: rewrite the statements before they are bound
+        Ok(statements)
+    }
+}
+```
+
+The `SqlDialect` trait methods:
+
+- `name()` — Returns the dialect's unique identifier
+- `parse()` — Parses SQL text into KiteSQL statements; the dialect rejects syntax it does not support and may rewrite the statements
+- `comparison_type()` — Optional hook to pick the type both operands of a comparison (`=`, `<>`, `<`, `<=`, `>`, `>=`, `IN`, `BETWEEN`) are cast to
+- `boolean_text()` — Optional hook to choose the text of a boolean in `CAST(.. AS CHAR)` or `CAST(.. AS VARCHAR)` (default `'true'`/`'false'`)
+- `begin_commits_active_transaction()` — Optional hook to make `BEGIN` in a `Session` commit the open transaction and start a new one (default: rejected)
+
+`DataTypeMapper::map_data_type()` maps types inside expressions (`CAST`, typed literals); `map_column_type()` maps the types of column definitions and defaults to `map_data_type()`.
+
+By default, the `GenericSqlDialect` is used, which provides standard SQL behavior with no custom transformations.
