@@ -267,7 +267,8 @@ If `unsafe_txdb_checkpoint` is not enabled, `build_rocksdb()` returns an explici
   - It references the parent's primary key or a unique key of the same types, and the child needs an index led by its columns, such as `INDEX (cols)`.
   - A child row needs its parent row unless a key column is NULL.
   - `ON DELETE`: `RESTRICT` / `NO ACTION` (the default) rejects deleting a referenced parent row, `CASCADE` deletes the children as well, and `SET NULL` / `SET DEFAULT` set the child key, which cannot be in the primary key.
-  - Changing referenced parent columns is rejected. Other `ON UPDATE` actions, `MATCH FULL` and `DEFERRABLE` are not supported.
+  - `ON UPDATE`: `CASCADE`, `SET NULL` and `SET DEFAULT` are accepted and stored (with the same primary-key and nullability checks as `ON DELETE`), but changing a referenced parent key that still has children is rejected with a foreign key violation for every action, as with `RESTRICT` / `NO ACTION`. Acting on the declared action is not implemented yet.
+  - `MATCH FULL` and `DEFERRABLE` are not supported.
 
 ### Supports index type
 - PrimaryKey

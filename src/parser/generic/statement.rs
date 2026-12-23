@@ -408,23 +408,12 @@ impl Lower<'_> {
         foreign_key: ForeignKeyConstraint,
         option_name: Option<Ident>,
     ) -> Result<ast::ForeignKeyConstraint, DatabaseError> {
-        let restricts = |action: Option<ReferentialAction>| {
-            matches!(
-                action,
-                None | Some(ReferentialAction::Restrict | ReferentialAction::NoAction)
-            )
-        };
-        let on_delete = match foreign_key.on_delete {
+        let action = |action: Option<ReferentialAction>| match action {
             Some(ReferentialAction::Cascade) => ForeignKeyAction::Cascade,
             Some(ReferentialAction::SetNull) => ForeignKeyAction::SetNull,
             Some(ReferentialAction::SetDefault) => ForeignKeyAction::SetDefault,
             _ => ForeignKeyAction::Restrict,
         };
-        if !restricts(foreign_key.on_update) {
-            return Err(unsupported(
-                "foreign key ON UPDATE actions other than RESTRICT and NO ACTION",
-            ));
-        }
         if !matches!(
             foreign_key.match_kind,
             None | Some(ConstraintReferenceMatchKind::Simple)
@@ -449,7 +438,8 @@ impl Lower<'_> {
                 .into_iter()
                 .map(|name| self.ident(name))
                 .collect(),
-            on_delete,
+            on_delete: action(foreign_key.on_delete),
+            on_update: action(foreign_key.on_update),
         })
     }
 

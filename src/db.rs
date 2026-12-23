@@ -2674,6 +2674,61 @@ pub(crate) mod test {
 
     #[cfg(feature = "rocksdb")]
     #[test]
+    fn test_foreign_key_on_update_survives_reopen() -> Result<(), DatabaseError> {
+        let temp_dir = TempDir::new().expect("unable to create temporary working directory");
+        let violation = |result: Result<(), DatabaseError>| match result {
+            Err(DatabaseError::ForeignKeyViolation(name)) => name,
+            other => panic!("expected a foreign key violation, got {other:?}"),
+        };
+        {
+            let mut kite_sql = DataBaseBuilder::path(temp_dir.path()).build_rocksdb()?;
+            kite_sql.ddl("create table parents (id int primary key)")?;
+            kite_sql.ddl(
+                "create table children (id int primary key, \
+                 pid int references parents(id) on delete set null on update cascade, \
+                 index (pid))",
+            )?;
+            kite_sql.ddl(
+                "create table children_set_null (id int primary key, \
+                 pid int references parents(id) on update set null, index (pid))",
+            )?;
+            kite_sql.run("insert into parents values (1)")?.done()?;
+            kite_sql
+                .run("insert into children values (10, 1)")?
+                .done()?;
+            kite_sql
+                .run("insert into children_set_null values (20, 1)")?
+                .done()?;
+        }
+
+        let mut kite_sql = DataBaseBuilder::path(temp_dir.path()).build_rocksdb()?;
+        kite_sql.load(CatalogKind::Table("parents".to_string()))?;
+        kite_sql.load(CatalogKind::Table("children".to_string()))?;
+        kite_sql.load(CatalogKind::Table("children_set_null".to_string()))?;
+        assert!(matches!(
+            kite_sql.ddl("alter table children_set_null alter column pid set not null"),
+            Err(DatabaseError::UnsupportedStmt(message))
+                if message.contains("sets it to NULL")
+        ));
+        assert_eq!(
+            violation(
+                kite_sql
+                    .run("update parents set id = 2 where id = 1")
+                    .and_then(|iter| iter.done())
+            ),
+            "children_fk_1"
+        );
+        let mut count = kite_sql.run("select count(*) from children where pid = 1")?;
+        assert_eq!(
+            count.next_tuple(|_, row| row.clone())?.unwrap(),
+            vec![DataValue::Int64(1)]
+        );
+        count.done()?;
+        Ok(())
+    }
+
+    #[cfg(feature = "rocksdb")]
+    #[test]
     fn test_check_constraints_survive_reopen() -> Result<(), DatabaseError> {
         let temp_dir = TempDir::new().expect("unable to create temporary working directory");
         let violation = |result: Result<(), DatabaseError>| match result {

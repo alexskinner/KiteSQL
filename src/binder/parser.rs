@@ -1176,25 +1176,26 @@ where
             let id = child_column
                 .id()
                 .ok_or_else(|| DatabaseError::column_not_found(column.to_string()))?;
-            let sets = match foreign_key.on_delete {
-                ForeignKeyAction::SetNull => Some("SET NULL"),
-                ForeignKeyAction::SetDefault => Some("SET DEFAULT"),
-                ForeignKeyAction::Restrict | ForeignKeyAction::Cascade => None,
-            };
-            if let Some(action) = sets {
-                if child_column.desc().is_primary() {
-                    return Err(DatabaseError::InvalidValue(format!(
-                        "foreign key `{name}`: {action} cannot set primary key column `{}`",
-                        child_column.name()
-                    )));
-                }
-                let to_null = foreign_key.on_delete == ForeignKeyAction::SetNull
-                    || child_column.desc().default.is_none();
-                if to_null && !child_column.nullable() {
-                    return Err(DatabaseError::InvalidValue(format!(
-                        "foreign key `{name}`: {action} sets column `{}` to NULL, so it must be nullable",
-                        child_column.name()
-                    )));
+            for action in [foreign_key.on_delete, foreign_key.on_update] {
+                let sets = match action {
+                    ForeignKeyAction::SetNull => Some("SET NULL"),
+                    ForeignKeyAction::SetDefault => Some("SET DEFAULT"),
+                    ForeignKeyAction::Restrict | ForeignKeyAction::Cascade => None,
+                };
+                if let Some(action) = sets {
+                    if child_column.desc().is_primary() {
+                        return Err(DatabaseError::InvalidValue(format!(
+                            "foreign key `{name}`: {action} cannot set primary key column `{}`",
+                            child_column.name()
+                        )));
+                    }
+                    let to_null = action == "SET NULL" || child_column.desc().default.is_none();
+                    if to_null && !child_column.nullable() {
+                        return Err(DatabaseError::InvalidValue(format!(
+                            "foreign key `{name}`: {action} sets column `{}` to NULL, so it must be nullable",
+                            child_column.name()
+                        )));
+                    }
                 }
             }
             indexed_columns.push(IndexedColumn { id, position });
@@ -1229,6 +1230,7 @@ where
             parent_index_id: parent_index.id,
             index,
             on_delete: foreign_key.on_delete,
+            on_update: foreign_key.on_update,
         })
     }
 

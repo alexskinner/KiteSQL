@@ -431,8 +431,17 @@ create table bad (id int primary key, u int not null references users(id) on del
 statement error foreign key `bad_fk_1`: SET DEFAULT cannot set primary key column `u`
 create table bad (u int primary key default 1 references users(id) on delete set default)
 
-statement error foreign key ON UPDATE actions other than RESTRICT and NO ACTION
-create table bad (id int primary key, u int references users(id) on update cascade, index (u))
+statement error foreign key `bad_fk_1`: SET NULL sets column `u` to NULL, so it must be nullable
+create table bad (id int primary key, u int not null references users(id) on update set null, index (u))
+
+statement error foreign key `bad_fk_1`: SET NULL cannot set primary key column `u`
+create table bad (u int primary key references users(id) on update set null)
+
+statement error foreign key `bad_fk_1`: SET DEFAULT sets column `u` to NULL, so it must be nullable
+create table bad (id int primary key, u int not null references users(id) on update set default, index (u))
+
+statement error foreign key `bad_fk_1`: SET DEFAULT cannot set primary key column `u`
+create table bad (u int primary key default 1 references users(id) on update set default)
 
 statement error an index name in FOREIGN KEY is not supported
 create table bad (id int primary key, u int, foreign key bad_u (u) references users(id), index (u))
@@ -926,3 +935,131 @@ drop table tasks
 
 statement ok
 drop table owners
+
+# ON UPDATE actions are accepted and stored. Changing a referenced key that still has children
+# fails with a foreign key violation for every action; the actions themselves are not run yet.
+statement ok
+create table parents (id int primary key, code varchar unique)
+
+statement ok
+create table children_cascade (id int primary key, pid int references parents(id) on update cascade, index (pid))
+
+statement ok
+create table children_set_null (id int primary key, pid int references parents(id) on update set null, index (pid))
+
+statement ok
+create table children_set_default (id int primary key, pid int default 0 references parents(id) on update set default, index (pid))
+
+statement ok
+create table children_mixed (id int primary key, pid int references parents(id) on delete set null on update cascade, index (pid))
+
+statement ok
+create table children_by_code (id int primary key, code varchar, index (code))
+
+statement ok
+alter table children_by_code add foreign key (code) references parents(code) on update set default
+
+statement error cannot make column `pid` NOT NULL: foreign key `children_set_null_fk_1` sets it to NULL
+alter table children_set_null alter column pid set not null
+
+statement ok
+insert into parents values (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (0, 'z')
+
+statement ok
+insert into children_cascade values (10, 1)
+
+statement ok
+insert into children_set_null values (20, 2)
+
+statement ok
+insert into children_set_default values (30, 3)
+
+statement ok
+insert into children_mixed values (40, 4)
+
+statement ok
+insert into children_by_code values (50, 'a')
+
+statement error foreign key constraint: `children_cascade_fk_1` is violated
+update parents set id = 11 where id = 1
+
+query II
+select * from children_cascade
+----
+10 1
+
+statement error foreign key constraint: `children_set_null_fk_1` is violated
+update parents set id = 12 where id = 2
+
+query II
+select * from children_set_null
+----
+20 2
+
+statement error foreign key constraint: `children_set_default_fk_1` is violated
+update parents set id = 13 where id = 3
+
+query II
+select * from children_set_default
+----
+30 3
+
+statement error foreign key constraint: `children_mixed_fk_1` is violated
+update parents set id = 14 where id = 4
+
+query II
+select * from children_mixed
+----
+40 4
+
+# REPLACE that changes a referenced unique key still rejects; ON DELETE still runs.
+statement error foreign key constraint: `children_by_code_fk_1` is violated
+replace into parents values (1, 'x')
+
+query IT
+select * from children_by_code
+----
+50 a
+
+query IT
+select * from parents where id = 1
+----
+1 a
+
+statement ok
+delete from children_cascade
+
+statement ok
+delete from children_set_null
+
+statement ok
+delete from children_set_default
+
+statement ok
+delete from children_by_code
+
+statement ok
+delete from parents where id = 4
+
+query II
+select * from children_mixed
+----
+40 NULL
+
+statement ok
+drop table children_by_code
+
+statement ok
+drop table children_mixed
+
+statement ok
+drop table children_set_default
+
+statement ok
+drop table children_set_null
+
+statement ok
+drop table children_cascade
+
+statement ok
+drop table parents
