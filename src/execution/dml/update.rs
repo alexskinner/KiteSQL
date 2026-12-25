@@ -14,7 +14,8 @@
 
 use crate::catalog::table::DmlTable;
 use crate::errors::DatabaseError;
-use crate::execution::dml::update_row;
+use crate::execution::dml::foreign_key::KeyChange;
+use crate::execution::dml::{follow_keys, update_row};
 use crate::execution::{
     build_read, ExecBuilder, ExecContext, ExecNode, ExecutorNode, WriteExecutor,
 };
@@ -25,6 +26,7 @@ use crate::planner::{ExecMetaArena, MetaArena};
 use crate::storage::StorageTransaction;
 use crate::types::tuple::TupleImpl;
 use crate::types::tuple_builder::TupleBuilder;
+use std::collections::VecDeque;
 use std::mem;
 
 pub struct Update<'a> {
@@ -80,6 +82,7 @@ impl<'a, T: StorageTransaction + 'a> ExecutorNode<'a, T> for Update<'a> {
         } = self;
         let mut updated_count = 0;
         let mut changes = Vec::with_capacity(value_exprs.len());
+        let mut changed = VecDeque::<KeyChange>::new();
         let catalog = arena
             .table_cache()
             .get(&table.table_id)
@@ -104,9 +107,19 @@ impl<'a, T: StorageTransaction + 'a> ExecutorNode<'a, T> for Update<'a> {
                 };
                 row.values.truncate(table.columns.len());
             }
-            update_row(arena, plan_arena, table, catalog, &mut tuple, &mut changes).await?;
+            update_row(
+                arena,
+                plan_arena,
+                table,
+                catalog,
+                &mut tuple,
+                &mut changes,
+                &mut changed,
+            )
+            .await?;
             updated_count += 1;
         }
+        follow_keys(arena, plan_arena, &mut changed).await?;
         arena.produce(TupleBuilder::build_result(updated_count.to_string()).into());
         arena.resume();
         Ok(())

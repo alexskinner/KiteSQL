@@ -936,26 +936,370 @@ drop table tasks
 statement ok
 drop table owners
 
-# ON UPDATE CASCADE is stored; changing a referenced key with children still fails.
+# ON UPDATE CASCADE: child keys follow the new parent key.
 statement ok
-create table parents (id int primary key)
+create table parents (id int primary key, code varchar unique)
 
 statement ok
-create table children (id int primary key, pid int references parents(id) on update cascade, index (pid))
+create table children (id int primary key, pid int references parents(id) on delete set null on update cascade, index (pid))
 
 statement ok
-insert into parents values (1)
+create table join_t (pid int references parents(id) on update cascade, n int, primary key (pid, n))
 
 statement ok
-insert into children values (10, 1)
+create table dual_fk (id int primary key, a int references parents(id) on update cascade, b int references parents(id) on update cascade, index (a), index (b))
 
-statement error foreign key constraint: `children_fk_1` is violated
+statement ok
+create table gchild (id int primary key, cid int references children(id) on update cascade, index (cid))
+
+statement ok
+insert into parents values (1, 'a'), (3, 'c'), (5, 'e'), (0, 'z')
+
+statement ok
+insert into children values (10, 1), (11, 3)
+
+statement ok
+insert into join_t values (1, 1), (1, 2)
+
+statement ok
+insert into dual_fk values (20, 1, 1)
+
+statement ok
+insert into gchild values (30, 10)
+
+statement ok
 update parents set id = 2 where id = 1
 
-query II
+query II rowsort
 select * from children
 ----
-10 1
+10 2
+11 3
+
+query II rowsort
+select * from join_t
+----
+2 1
+2 2
+
+query III
+select * from dual_fk
+----
+20 2 2
+
+query II
+select * from gchild
+----
+30 10
+
+# Several parent rows in one statement (ids with gaps: uniqueness is checked immediately).
+statement ok
+update parents set id = id + 10 where id in (3, 5)
+
+query II
+select * from children where pid = 13
+----
+11 13
+
+# Self reference: a child row, a row that is its own child, and a PK that is the FK.
+statement ok
+create table staff (id int primary key, boss int references staff(id) on update cascade, index (boss))
+
+statement ok
+insert into staff values (1, null), (2, 1)
+
+statement ok
+update staff set id = 8 where id = 1
+
+query II rowsort
+select * from staff
+----
+2 8
+8 NULL
+
+statement ok
+drop table staff
+
+statement ok
+create table staff (id int primary key, boss int references staff(id) on update cascade, index (boss))
+
+statement ok
+insert into staff values (1, 1)
+
+statement ok
+update staff set id = 8 where id = 1
+
+query II
+select * from staff
+----
+8 8
+
+statement ok
+drop table staff
+
+statement ok
+create table self_pk (a int primary key references self_pk on update cascade)
+
+statement ok
+insert into self_pk values (1), (2)
+
+statement ok
+update self_pk set a = 10 where a = 1
+
+query I
+select * from self_pk order by a
+----
+2
+10
+
+statement ok
+drop table self_pk
+
+# REPLACE changing a referenced unique key cascades.
+statement ok
+create table by_code (id int primary key, code varchar references parents(code) on update cascade, index (code))
+
+statement ok
+insert into by_code values (40, 'a')
+
+statement ok
+replace into parents values (2, 'aa')
+
+query IT
+select * from by_code
+----
+40 aa
+
+statement ok
+drop table by_code
+
+# A child CHECK that fails on the cascaded value fails the statement.
+statement ok
+create table checked (id int primary key, pid int references parents(id) on update cascade, check (pid < 100), index (pid))
+
+statement ok
+insert into checked values (50, 0)
+
+statement error check constraint: `checked_chk_1` is violated
+update parents set id = 100 where id = 0
+
+query II
+select * from checked
+----
+50 0
+
+statement ok
+drop table checked
+
+# A RESTRICT foreign key on the same parent still refuses the change.
+statement ok
+create table held (id int primary key, pid int references parents(id), index (pid))
+
+statement ok
+insert into held values (60, 2)
+
+statement error foreign key constraint: `held_fk_1` is violated
+update parents set id = 7 where id = 2
+
+query II
+select * from held
+----
+60 2
+
+statement ok
+drop table held
+
+# DELETE SET NULL that changes a unique key grandchildren follow with ON UPDATE CASCADE.
+statement ok
+create table uniq_parent (id int primary key, k int unique)
+
+statement ok
+create table mid (id int primary key, k int unique references uniq_parent(k) on delete set null, index (k))
+
+statement ok
+create table tip (id int primary key, k int references mid(k) on update cascade, index (k))
+
+statement ok
+insert into uniq_parent values (1, 10)
+
+statement ok
+insert into mid values (1, 10)
+
+statement ok
+insert into tip values (1, 10)
+
+statement ok
+delete from uniq_parent where id = 1
+
+query II
+select * from mid
+----
+1 NULL
+
+query II
+select * from tip
+----
+1 NULL
+
+statement ok
+drop table tip
+
+statement ok
+drop table mid
+
+statement ok
+drop table uniq_parent
+
+# Unchanged keys do nothing.
+statement ok
+update parents set code = code where id = 2
+
+query IT
+select * from parents where id = 2
+----
+2 aa
+
+# Overlapping composite keys: child reachable via g(a) and via p_ab(a,b).
+# When p_ab is registered on g before the child, both of the child's FK orders cascade.
+statement ok
+create table g (a int primary key)
+
+statement ok
+create table p_ab (a int, b int, primary key (a, b), foreign key (a) references g(a) on update cascade)
+
+statement ok
+create table c_ok (a int, b int, primary key (a, b), foreign key (a, b) references p_ab on update cascade, foreign key (a) references g(a) on update cascade)
+
+statement ok
+insert into g values (1)
+
+statement ok
+insert into p_ab values (1, 9)
+
+statement ok
+insert into c_ok values (1, 9)
+
+statement ok
+update g set a = 2
+
+query II
+select * from c_ok
+----
+2 9
+
+query II
+select * from p_ab
+----
+2 9
+
+statement ok
+drop table c_ok
+
+statement ok
+drop table p_ab
+
+statement ok
+drop table g
+
+statement ok
+create table g (a int primary key)
+
+statement ok
+create table p_ab (a int, b int, primary key (a, b), foreign key (a) references g(a) on update cascade)
+
+statement ok
+create table c_rev (a int, b int, primary key (a, b), foreign key (a) references g(a) on update cascade, foreign key (a, b) references p_ab on update cascade)
+
+statement ok
+insert into g values (1)
+
+statement ok
+insert into p_ab values (1, 9)
+
+statement ok
+insert into c_rev values (1, 9)
+
+statement ok
+update g set a = 2
+
+query II
+select * from c_rev
+----
+2 9
+
+query II
+select * from p_ab
+----
+2 9
+
+statement ok
+drop table c_rev
+
+statement ok
+drop table p_ab
+
+statement ok
+drop table g
+
+# Risky order: child is registered on g before p_ab (ALTER ADD). g cascades to the
+# child first; check_parents looks for p_ab(2, 9) before it exists and refuses.
+# No wrong data remains.
+statement ok
+create table g (a int primary key)
+
+statement ok
+create table p_ab (a int, b int, primary key (a, b))
+
+statement ok
+create table c_late (a int, b int, primary key (a, b), foreign key (a, b) references p_ab on update cascade, foreign key (a) references g(a) on update cascade)
+
+statement ok
+alter table p_ab add foreign key (a) references g(a) on update cascade
+
+statement ok
+insert into g values (1)
+
+statement ok
+insert into p_ab values (1, 9)
+
+statement ok
+insert into c_late values (1, 9)
+
+statement error foreign key constraint
+update g set a = 2
+
+query I
+select a from g
+----
+1
+
+query II
+select * from p_ab
+----
+1 9
+
+query II
+select * from c_late
+----
+1 9
+
+statement ok
+drop table c_late
+
+statement ok
+drop table p_ab
+
+statement ok
+drop table g
+
+statement ok
+drop table gchild
+
+statement ok
+drop table dual_fk
+
+statement ok
+drop table join_t
 
 statement ok
 drop table children

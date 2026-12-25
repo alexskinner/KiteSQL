@@ -38,11 +38,11 @@ use std::sync::OnceLock;
 
 const SCHEMA: &[&str] = &[
     "create table p(id int primary key, k int unique)",
-    "create table c(id int primary key, pid int references p(id) on delete cascade, \
-     pkey int references p(k), index (pid), index (pkey))",
-    "create table g(id int primary key, cid int references c(id) on delete cascade, \
+    "create table c(id int primary key, pid int references p(id) on delete cascade on update cascade, \
+     pkey int references p(k) on update cascade, index (pid), index (pkey))",
+    "create table g(id int primary key, cid int references c(id) on delete cascade on update cascade, \
      pkey int references p(k) on delete set null, index (cid), index (pkey))",
-    "create table s(id int primary key, up int references s(id) on delete cascade, \
+    "create table s(id int primary key, up int references s(id) on delete cascade on update cascade, \
      pid int references p(id) on delete cascade, \
      cid int default 0 references c(id) on delete set default, \
      index (up), index (pid), index (cid))",

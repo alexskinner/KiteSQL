@@ -12,11 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::catalog::table::DmlTable;
 use crate::catalog::{TableCatalog, TableId};
 use crate::errors::DatabaseError;
-use crate::execution::dml::foreign_key::{check_children, ChildRow, ParentChange};
-use crate::execution::dml::{update_row, write_index_entries, IndexWrite};
+use crate::execution::dml::foreign_key::{check_children, ChildRow, KeyChange, ParentChange};
+use crate::execution::dml::{
+    follow_keys, read_row, set_table, update_row, write_index_entries, IndexWrite,
+};
 use crate::execution::{
     build_read, ExecBuilder, ExecContext, ExecNode, ExecutorNode, WriteExecutor,
 };
@@ -24,13 +25,11 @@ use crate::planner::operator::delete::DeleteOperator;
 use crate::planner::LogicalPlan;
 use crate::planner::{ExecMetaArena, MetaArena};
 use crate::storage::StorageTransaction;
-use crate::types::constraint::{
-    CheckConstraint, ConstraintId, ForeignKeyAction, ForeignKeyConstraint,
-};
-use crate::types::index::IndexMeta;
-use crate::types::tuple::{TupleId, TupleImpl};
+use crate::types::constraint::ForeignKeyAction;
+use crate::types::tuple::TupleImpl;
 use crate::types::tuple_builder::TupleBuilder;
 use crate::types::value::DataValue;
+use std::collections::VecDeque;
 use std::mem;
 
 pub struct Delete<'a> {
@@ -90,6 +89,7 @@ impl<'a, T: StorageTransaction + 'a> ExecutorNode<'a, T> for Delete<'a> {
                 .is_some_and(|foreign_key| foreign_key.on_delete != ForeignKeyAction::Restrict)
         });
         let mut cascaded = Vec::new();
+        let mut changed = VecDeque::<KeyChange>::new();
         let mut set_tables = Vec::new();
         let mut changes = Vec::new();
         let mut row = TupleImpl::default();
@@ -134,38 +134,25 @@ impl<'a, T: StorageTransaction + 'a> ExecutorNode<'a, T> for Delete<'a> {
                         };
                         changes.push((column.position, value.unwrap_or(DataValue::Null)));
                     }
-                    update_row(arena, plan_arena, table, child, &mut row, &mut changes).await?;
+                    update_row(
+                        arena,
+                        plan_arena,
+                        table,
+                        child,
+                        &mut row,
+                        &mut changes,
+                        &mut changed,
+                    )
+                    .await?;
                 }
             }
+            follow_keys(arena, plan_arena, &mut changed).await?;
         }
 
         arena.produce(TupleBuilder::build_result(deleted_count.to_string()).into());
         arena.resume();
         Ok(())
     }
-}
-
-#[maybe_async]
-async fn read_row<'a, T: StorageTransaction + 'a>(
-    arena: &mut ExecContext<'_, 'a, '_, T>,
-    table: &TableCatalog,
-    tuple_id: &TupleId,
-    row: &mut TupleImpl,
-) -> Result<bool, DatabaseError> {
-    let TupleImpl::Tuple(row) = row else {
-        unreachable!("rows are read into a plain tuple");
-    };
-    let (transaction, table_codec) = arena.transaction_codec_mut();
-    transaction
-        .get_tuple_by_id_into(
-            table_codec,
-            table.id(),
-            tuple_id,
-            table.serializers(),
-            table.columns_len(),
-            row,
-        )
-        .await
 }
 
 #[maybe_async]
@@ -191,33 +178,4 @@ where
     transaction
         .remove_tuple(table_codec, table_id, tuple_id)
         .await
-}
-
-fn set_table<'t>(
-    set_tables: &'t mut Vec<(TableId, ConstraintId, DmlTable)>,
-    plan_arena: &(dyn MetaArena + '_),
-    child: &TableCatalog,
-    foreign_key: &ForeignKeyConstraint,
-) -> Result<&'t DmlTable, DatabaseError> {
-    let made = set_tables
-        .iter()
-        .position(|(table_id, id, _)| *table_id == child.id() && *id == foreign_key.id);
-    let i = match made {
-        Some(i) => i,
-        None => {
-            let reads = |index: &IndexMeta| {
-                index
-                    .columns
-                    .iter()
-                    .any(|column| foreign_key.reads(|read| read == column.position))
-            };
-            let checks = |check: &CheckConstraint, arena: &dyn MetaArena| {
-                check.reads(arena, |position| foreign_key.reads(|read| read == position))
-            };
-            let table = child.dml_table(plan_arena, reads, checks)?;
-            set_tables.push((child.id(), foreign_key.id, table));
-            set_tables.len() - 1
-        }
-    };
-    Ok(&set_tables[i].2)
 }

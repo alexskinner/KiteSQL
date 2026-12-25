@@ -26,6 +26,7 @@ use crate::types::serialize::BytesPool;
 use crate::types::tuple::{Input, TupleId, TupleImpl};
 use crate::types::value::DataValue;
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::mem;
 use std::ops::Bound;
 
@@ -60,10 +61,20 @@ where
 
 pub(crate) type ChildRow = (TableId, ConstraintId, TupleId);
 
+/// A referenced key that changed, for a foreign key with ON UPDATE CASCADE.
+pub(crate) struct KeyChange {
+    pub(crate) child: TableId,
+    pub(crate) foreign_key: ConstraintId,
+    /// Old and new parent key values in parent-index column order.
+    pub(crate) old: Vec<DataValue>,
+    pub(crate) new: Vec<DataValue>,
+}
+
 pub(crate) enum ParentChange<'a, N: ?Sized> {
     /// ON DELETE CASCADE, SET NULL and SET DEFAULT add the children they change here.
     Delete(&'a mut Vec<ChildRow>),
-    Update(&'a N),
+    /// ON UPDATE CASCADE queues the old and new key; RESTRICT still scans.
+    Update(&'a N, &'a mut VecDeque<KeyChange>),
 }
 
 #[maybe_async]
@@ -93,8 +104,17 @@ where
                 let acts = link.foreign_key.on_delete != ForeignKeyAction::Restrict;
                 acts.then_some(&mut **cascaded)
             }
-            ParentChange::Update(new) => {
+            ParentChange::Update(new, changed) => {
                 if same(link.parent_values(old), link.parent_values(*new))? {
+                    continue;
+                }
+                if link.foreign_key.on_update == ForeignKeyAction::Cascade {
+                    changed.push_back(KeyChange {
+                        child: link.child.id(),
+                        foreign_key: link.foreign_key.id,
+                        old: owned(link.parent_values(old))?,
+                        new: owned(link.parent_values(*new))?,
+                    });
                     continue;
                 }
                 // self reference: A row that still references its old key is its own child.
@@ -118,6 +138,56 @@ where
         }
     }
     Ok(())
+}
+
+/// Finds children of `key` (values in parent-index column order, as `KeyChange` stores them).
+#[maybe_async]
+pub(crate) async fn children_of<'a, T, M>(
+    arena: &mut ExecContext<'_, 'a, '_, T>,
+    plan_arena: &M,
+    child: &TableCatalog,
+    foreign_key: &ForeignKeyConstraint,
+    key: &[DataValue],
+    found: &mut Vec<ChildRow>,
+) -> Result<(), DatabaseError>
+where
+    T: StorageTransaction + 'a,
+    M: MetaArena + ?Sized,
+{
+    let link = Link::from_child(arena.table_cache(), child, foreign_key, plan_arena)?;
+    let (transaction, table_codec) = arena.transaction_codec_mut();
+    let parent = ParentKey(link.parent_index, key);
+    #[cfg(feature = "async")]
+    {
+        Box::pin(link.has_child(transaction, table_codec, &parent, None, Some(found)))
+            .await
+            .map(drop)
+    }
+    #[cfg(not(feature = "async"))]
+    {
+        link.has_child(transaction, table_codec, &parent, None, Some(found))
+            .await
+            .map(drop)
+    }
+}
+
+/// A stored parent key as the row `prefix_values` reads (values in parent-index column order).
+struct ParentKey<'a>(&'a IndexMeta, &'a [DataValue]);
+
+impl Input for ParentKey<'_> {
+    fn width(&self) -> usize {
+        self.1.len()
+    }
+
+    fn column(&self, position: usize) -> Cow<'_, DataValue> {
+        let i = self
+            .0
+            .columns
+            .iter()
+            .position(|column| column.position == position)
+            .expect("a parent key column");
+        Cow::Borrowed(&self.1[i])
+    }
 }
 
 struct Link<'a> {

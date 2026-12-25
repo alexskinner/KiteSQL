@@ -25,16 +25,19 @@ pub(crate) mod update;
 use crate::catalog::table::DmlTable;
 use crate::catalog::{TableCatalog, TableId};
 use crate::errors::DatabaseError;
-use crate::execution::dml::foreign_key::{check_children, check_parents, ParentChange};
+use crate::execution::dml::foreign_key::{
+    check_children, check_parents, children_of, KeyChange, ParentChange,
+};
 use crate::execution::ExecContext;
 use crate::maybe_async::MaybeSync;
 use crate::planner::MetaArena;
 use crate::storage::StorageTransaction;
-use crate::types::constraint::CheckConstraint;
-use crate::types::index::{Index, IndexKey, IndexMetaRef};
+use crate::types::constraint::{CheckConstraint, ConstraintId, ForeignKeyConstraint};
+use crate::types::index::{Index, IndexKey, IndexMeta, IndexMetaRef};
 use crate::types::tuple::{Input, Tuple, TupleId, TupleImpl, TupleLike};
 use crate::types::value::DataValue;
 use std::borrow::Cow;
+use std::collections::VecDeque;
 
 #[derive(Clone, Copy)]
 pub(crate) enum IndexWrite {
@@ -109,6 +112,7 @@ pub(crate) async fn update_row<'a, T, M>(
     catalog: &TableCatalog,
     row: &mut TupleImpl,
     changes: &mut Vec<(usize, DataValue)>,
+    changed: &mut VecDeque<KeyChange>,
 ) -> Result<(), DatabaseError>
 where
     T: StorageTransaction + 'a,
@@ -131,7 +135,7 @@ where
     check_parents(arena, plan_arena, catalog, foreign_keys, &new_row).await?;
 
     let references = catalog.referenced_by_reading(is_updated, plan_arena);
-    let change = ParentChange::Update(&new_row);
+    let change = ParentChange::Update(&new_row, changed);
     check_children(arena, plan_arena, catalog, references, &*row, change).await?;
 
     let (table_id, indexes) = (table.table_id, &table.indexes);
@@ -169,4 +173,138 @@ where
                 .await
         })
         .await
+}
+
+/// Applies queued ON UPDATE CASCADE key changes after the statement's rows.
+/// No-op when the queue is empty. Boxed under async so ExecNode futures stay small.
+#[maybe_async]
+pub(crate) async fn follow_keys<'a, T, M>(
+    arena: &mut ExecContext<'_, 'a, '_, T>,
+    plan_arena: &M,
+    changed: &mut VecDeque<KeyChange>,
+) -> Result<(), DatabaseError>
+where
+    T: StorageTransaction + 'a,
+    M: MetaArena + 'a,
+{
+    if changed.is_empty() {
+        return Ok(());
+    }
+    #[cfg(feature = "async")]
+    {
+        Box::pin(follow_keys_inner(arena, plan_arena, changed)).await
+    }
+    #[cfg(not(feature = "async"))]
+    {
+        follow_keys_inner(arena, plan_arena, changed).await
+    }
+}
+
+#[maybe_async]
+async fn follow_keys_inner<'a, T, M>(
+    arena: &mut ExecContext<'_, 'a, '_, T>,
+    plan_arena: &M,
+    changed: &mut VecDeque<KeyChange>,
+) -> Result<(), DatabaseError>
+where
+    T: StorageTransaction + 'a,
+    M: MetaArena + 'a,
+{
+    let mut set_tables = Vec::new();
+    let mut children = Vec::new();
+    let mut changes = Vec::new();
+    let mut row = TupleImpl::default();
+    while let Some(change) = changed.pop_front() {
+        let table_cache = arena.table_cache();
+        let child = table_cache
+            .get(&change.child)
+            .ok_or(DatabaseError::TableNotFound)?;
+        let foreign_key = child
+            .foreign_key(change.foreign_key)
+            .ok_or(DatabaseError::TableNotFound)?;
+        children_of(
+            arena,
+            plan_arena,
+            child,
+            foreign_key,
+            &change.old,
+            &mut children,
+        )
+        .await?;
+        let table = set_table(&mut set_tables, plan_arena, child, foreign_key)?;
+        for (_, _, tuple_id) in children.drain(..) {
+            if !read_row(arena, child, &tuple_id, &mut row).await? {
+                continue;
+            }
+            for (i, column) in foreign_key.columns.iter().enumerate() {
+                changes.push((column.position, change.new[i].clone()));
+            }
+            update_row(
+                arena,
+                plan_arena,
+                table,
+                child,
+                &mut row,
+                &mut changes,
+                changed,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+#[maybe_async]
+pub(crate) async fn read_row<'a, T: StorageTransaction + 'a>(
+    arena: &mut ExecContext<'_, 'a, '_, T>,
+    table: &TableCatalog,
+    tuple_id: &TupleId,
+    row: &mut TupleImpl,
+) -> Result<bool, DatabaseError> {
+    let TupleImpl::Tuple(row) = row else {
+        unreachable!("rows are read into a plain tuple");
+    };
+    let (transaction, table_codec) = arena.transaction_codec_mut();
+    transaction
+        .get_tuple_by_id_into(
+            table_codec,
+            table.id(),
+            tuple_id,
+            table.serializers(),
+            table.columns_len(),
+            row,
+        )
+        .await
+}
+
+pub(crate) fn set_table<'t>(
+    set_tables: &'t mut Vec<(TableId, ConstraintId, DmlTable)>,
+    plan_arena: &(dyn MetaArena + '_),
+    child: &TableCatalog,
+    foreign_key: &ForeignKeyConstraint,
+) -> Result<&'t DmlTable, DatabaseError> {
+    let made = set_tables
+        .iter()
+        .position(|(table_id, id, _)| *table_id == child.id() && *id == foreign_key.id);
+    let i = match made {
+        Some(i) => i,
+        None => {
+            // A cascade that moves the child's primary key must rewrite every secondary index.
+            let moves = foreign_key.reads(|read| child.primary_key_indices().contains(&read));
+            let reads = |index: &IndexMeta| {
+                moves
+                    || index
+                        .columns
+                        .iter()
+                        .any(|column| foreign_key.reads(|read| read == column.position))
+            };
+            let checks = |check: &CheckConstraint, arena: &dyn MetaArena| {
+                check.reads(arena, |position| foreign_key.reads(|read| read == position))
+            };
+            let table = child.dml_table(plan_arena, reads, checks)?;
+            set_tables.push((child.id(), foreign_key.id, table));
+            set_tables.len() - 1
+        }
+    };
+    Ok(&set_tables[i].2)
 }

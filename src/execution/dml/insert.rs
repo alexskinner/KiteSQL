@@ -15,8 +15,8 @@
 use crate::catalog::table::DmlTable;
 use crate::catalog::{ColumnRef, TableId};
 use crate::errors::DatabaseError;
-use crate::execution::dml::foreign_key::{check_children, check_parents, ParentChange};
-use crate::execution::dml::{write_index_entries, IndexWrite};
+use crate::execution::dml::foreign_key::{check_children, check_parents, KeyChange, ParentChange};
+use crate::execution::dml::{follow_keys, write_index_entries, IndexWrite};
 #[cfg(feature = "spill")]
 use crate::execution::spill::SpillVec;
 use crate::execution::{
@@ -31,6 +31,7 @@ use crate::types::tuple::{Tuple, TupleImpl};
 use crate::types::tuple_builder::TupleBuilder;
 use crate::types::value::DataValue;
 use crate::types::LogicalType;
+use std::collections::VecDeque;
 use std::mem;
 
 #[cfg(feature = "spill")]
@@ -118,6 +119,7 @@ impl<'a, T: StorageTransaction + 'a> ExecutorNode<'a, T> for Insert<'a> {
         }
         let mut returned_rows = ReturnedRows::new();
         let mut inserted_count = 0;
+        let mut changed = VecDeque::<KeyChange>::new();
         let catalog = arena
             .table_cache()
             .get(&table.table_id)
@@ -175,7 +177,7 @@ impl<'a, T: StorageTransaction + 'a> ExecutorNode<'a, T> for Insert<'a> {
                         catalog,
                         catalog.referenced_by(),
                         &old,
-                        ParentChange::Update(&*tuple),
+                        ParentChange::Update(&*tuple, &mut changed),
                     )
                     .await?;
                     write_index_entries(
@@ -220,6 +222,7 @@ impl<'a, T: StorageTransaction + 'a> ExecutorNode<'a, T> for Insert<'a> {
                 returned_rows.push(tuple.take_values());
             }
         }
+        follow_keys(arena, plan_arena, &mut changed).await?;
         Identity::save(identity, arena, plan_arena).await?;
         if !*return_rows {
             arena.produce(TupleBuilder::build_result(inserted_count.to_string()).into());

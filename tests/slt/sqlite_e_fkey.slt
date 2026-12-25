@@ -9,26 +9,32 @@
 # supporting the feature only needs uncommenting it. A case that does not apply to KiteSQL is
 # left out, with a line on why where it would be.
 
-# TODO(ON UPDATE CASCADE): e_fkey-1, a changed parent key reaches its child.
-# statement ok
-# create table p (i varchar primary key)
-#
-# statement ok
-# create table c (id int primary key, j varchar references p on update cascade, index (j))
-#
-# statement ok
-# insert into p values ('hello')
-#
-# statement ok
-# insert into c values (1, 'hello')
-#
-# statement ok
-# update p set i = 'world'
-#
-# query T
-# select j from c
-# ----
-# world
+# e_fkey-1: a changed parent key reaches its child.
+statement ok
+create table p (i varchar primary key)
+
+statement ok
+create table c (id int primary key, j varchar references p on update cascade, index (j))
+
+statement ok
+insert into p values ('hello')
+
+statement ok
+insert into c values (1, 'hello')
+
+statement ok
+update p set i = 'world'
+
+query T
+select j from c
+----
+world
+
+statement ok
+drop table c
+
+statement ok
+drop table p
 
 # e_fkey-2 and e_fkey-3 test builds that omit foreign keys or triggers; nothing to port.
 #
@@ -621,7 +627,7 @@ drop table child2
 statement ok
 drop table parent
 
-# e_fkey-40: ON UPDATE CASCADE is accepted (runtime cascade is a later change).
+# e_fkey-40: ON UPDATE CASCADE is accepted.
 statement ok
 create table parent (x int primary key, y int)
 
@@ -882,32 +888,38 @@ drop table c1
 statement ok
 drop table p1
 
-# TODO(ON UPDATE CASCADE): e_fkey-47 and e_fkey-48, a child key follows the new value of its
-# parent key; a NULL parent key has no child to change.
-# statement ok
-# create table p1 (id int primary key, a int, b int unique)
-#
-# statement ok
-# create table c1 (id int primary key, c int references p1(b) on update cascade, d int, index (c))
-#
-# statement ok
-# insert into p1 values (1, null, null), (2, 4, 4), (3, 5, 5)
-#
-# statement ok
-# insert into c1 values (1, null, null), (2, 4, 4), (3, 5, 5)
-#
-# statement ok
-# update p1 set b = 10 where b = 5
-#
-# statement ok
-# update p1 set b = 11 where b = 4
-#
-# query II rowsort
-# select d, c from c1
-# ----
-# 4 11
-# 5 10
-# NULL NULL
+# e_fkey-47 and e_fkey-48: a child key follows the new value of its parent key; a NULL
+# parent key has no child to change.
+statement ok
+create table p1 (id int primary key, a int, b int unique)
+
+statement ok
+create table c1 (id int primary key, c int references p1(b) on update cascade, d int, index (c))
+
+statement ok
+insert into p1 values (1, null, null), (2, 4, 4), (3, 5, 5)
+
+statement ok
+insert into c1 values (1, null, null), (2, 4, 4), (3, 5, 5)
+
+statement ok
+update p1 set b = 10 where b = 5
+
+statement ok
+update p1 set b = 11 where b = 4
+
+query II rowsort
+select d, c from c1
+----
+4 11
+5 10
+NULL NULL
+
+statement ok
+drop table c1
+
+statement ok
+drop table p1
 
 # e_fkey-49 and e_fkey-50: the default a child key is set to needs its parent row as well.
 statement ok
@@ -944,27 +956,32 @@ drop table artist
 
 # e_fkey-51 orders triggers around the foreign key actions; KiteSQL has no triggers.
 
-# TODO(ON UPDATE CASCADE): e_fkey-52, an ON UPDATE action runs only when the new parent key
-# differs from the old one. SQLite also compares by collation and affinity, see e_fkey-15.
-# statement ok
-# create table zeus (a varchar, b varchar, primary key (a, b))
-#
-# statement ok
-# create table apollo (id int primary key, c varchar, d varchar, foreign key (c, d) references zeus on update cascade, index (c, d))
-#
-# statement ok
-# insert into zeus values ('abc', 'xyz')
-#
-# statement ok
-# insert into apollo values (1, 'abc', 'xyz')
-#
-# statement ok
-# update zeus set a = '1', b = '1'
-#
-# query TT
-# select c, d from apollo
-# ----
-# 1 1
+# e_fkey-52: an ON UPDATE action runs only when the new parent key differs from the old one.
+statement ok
+create table zeus (a varchar, b varchar, primary key (a, b))
+
+statement ok
+create table apollo (id int primary key, c varchar, d varchar, foreign key (c, d) references zeus on update cascade, index (c, d))
+
+statement ok
+insert into zeus values ('abc', 'xyz')
+
+statement ok
+insert into apollo values (1, 'abc', 'xyz')
+
+statement ok
+update zeus set a = '1', b = '1'
+
+query TT
+select c, d from apollo
+----
+1 1
+
+statement ok
+drop table apollo
+
+statement ok
+drop table zeus
 
 # TODO(ON UPDATE SET NULL): e_fkey-53, setting a parent key to the value it has runs no action.
 # statement ok
@@ -1025,8 +1042,35 @@ create table t1 (a int primary key, b int, foreign key (c, b) references t2(d), 
 # statement error
 # alter table tbl add column c int default 0 references xx
 
-# TODO(ON UPDATE CASCADE): e_fkey-56, a RENAME of a parent keeps its foreign keys, checked with
-# an UPDATE that cascades; the RENAME itself is covered by constraint.slt.
+# e_fkey-56: a RENAME of a parent keeps its foreign keys; an UPDATE still cascades.
+statement ok
+create table renamed_p (id int primary key)
+
+statement ok
+create table renamed_c (id int primary key, pid int references renamed_p(id) on update cascade, index (pid))
+
+statement ok
+insert into renamed_p values (1)
+
+statement ok
+insert into renamed_c values (10, 1)
+
+statement ok
+alter table renamed_p rename to renamed_p2
+
+statement ok
+update renamed_p2 set id = 2
+
+query II
+select * from renamed_c
+----
+10 2
+
+statement ok
+drop table renamed_c
+
+statement ok
+drop table renamed_p2
 
 # TODO(DROP TABLE runs the foreign key actions): e_fkey-57, a
 # DROP TABLE of a parent first deletes its rows, which runs the foreign key actions but no
@@ -1148,7 +1192,60 @@ drop table t0
 
 # e_fkey-63.1.2 and e_fkey-63.1.4 fail a chain deeper than SQLite's trigger depth; KiteSQL
 # cascades with a loop, so a deep chain needs no limit.
-# TODO(ON UPDATE CASCADE): e_fkey-63.2, the same for ON UPDATE CASCADE.
+# e_fkey-63.2: ON UPDATE CASCADE down a chain whose key is the primary key.
+statement ok
+create table u0 (a int primary key)
+
+statement ok
+create table u1 (a int primary key references u0 on update cascade)
+
+statement ok
+create table u2 (a int primary key references u1 on update cascade)
+
+statement ok
+create table u3 (a int primary key references u2 on update cascade)
+
+statement ok
+insert into u0 values (0)
+
+statement ok
+insert into u1 values (0)
+
+statement ok
+insert into u2 values (0)
+
+statement ok
+insert into u3 values (0)
+
+statement ok
+update u0 set a = 10
+
+query I
+select a from u1
+----
+10
+
+query I
+select a from u2
+----
+10
+
+query I
+select a from u3
+----
+10
+
+statement ok
+drop table u3
+
+statement ok
+drop table u2
+
+statement ok
+drop table u1
+
+statement ok
+drop table u0
 
 # e_fkey-64: ON DELETE CASCADE follows a self reference down a chain.
 statement ok
