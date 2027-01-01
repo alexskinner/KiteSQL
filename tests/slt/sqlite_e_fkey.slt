@@ -1140,18 +1140,27 @@ drop table p
 # e_fkey-60 and e_fkey-61 test PRAGMA foreign_keys, see e_fkey-4.
 
 # e_fkey-62: MATCH SIMPLE, where a child key with a NULL column needs no parent. MATCH FULL
-# and PARTIAL are rejected rather than parsed and ignored.
+# is accepted and ignored (same SIMPLE behaviour); MATCH PARTIAL is rejected.
 statement ok
 create table p (a int, b int, c int, primary key (b, c))
 
-statement error foreign key MATCH FULL/PARTIAL and DEFERRABLE
-create table c (id int primary key, e int, f int, foreign key (e, f) references p match full, index (e, f))
+statement ok
+insert into p values (1, 2, 3)
+
+statement ok
+create table c_full (id int primary key, e int, f int, foreign key (e, f) references p match full, index (e, f))
+
+statement ok
+insert into c_full values (1, 2, 3), (2, 9, null)
+
+statement ok
+drop table c_full
+
+statement error foreign key MATCH PARTIAL
+create table c (id int primary key, e int, f int, foreign key (e, f) references p match partial, index (e, f))
 
 statement ok
 create table c (id int primary key, e int, f int, foreign key (e, f) references p match simple, index (e, f))
-
-statement ok
-insert into p values (1, 2, 3)
 
 statement ok
 insert into c values (1, 2, 3), (2, 9, null), (3, null, 9), (4, null, null)

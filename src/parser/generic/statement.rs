@@ -19,12 +19,13 @@ use crate::parser::{ColumnOptionContext, ColumnOptionMapping};
 use crate::types::constraint::ForeignKeyAction;
 use sqlparser::ast::{
     AlterColumnOperation, AlterTableOperation, Assignment, AssignmentTarget, CheckConstraint,
-    ColumnDef, ColumnOption, ConstraintReferenceMatchKind, ContextModifier, CopyOption, CopySource,
-    CopyTarget, CreateIndex, CreateTable, DescribeAlias, Expr, ForeignKeyConstraint, FromTable,
-    FunctionArg, FunctionArgExpr, FunctionArguments, GeneratedAs, Ident, IndexColumn, IndexOption,
-    IndexType, Insert, NullsDistinctOption, ObjectNamePart, ObjectType, OnInsert,
-    ReferentialAction, RenameTableNameKind, Set, Spanned, SqliteOnConflict, Statement,
-    TableConstraint, TableFactor, TableObject, TableWithJoins, Value,
+    ColumnDef, ColumnOption, ConstraintCharacteristics, ConstraintReferenceMatchKind,
+    ContextModifier, CopyOption, CopySource, CopyTarget, CreateIndex, CreateTable, DeferrableInitial,
+    DescribeAlias, Expr, ForeignKeyConstraint, FromTable, FunctionArg, FunctionArgExpr,
+    FunctionArguments, GeneratedAs, Ident, IndexColumn, IndexOption, IndexType, Insert,
+    NullsDistinctOption, ObjectNamePart, ObjectType, OnInsert, ReferentialAction,
+    RenameTableNameKind, Set, Spanned, SqliteOnConflict, Statement, TableConstraint, TableFactor,
+    TableObject, TableWithJoins, Value,
 };
 
 use sqlparser::keywords::Keyword;
@@ -416,12 +417,30 @@ impl Lower<'_> {
         };
         let on_delete = action(foreign_key.on_delete);
         let on_update = action(foreign_key.on_update);
-        if !matches!(
-            foreign_key.match_kind,
-            None | Some(ConstraintReferenceMatchKind::Simple)
-        ) || foreign_key.characteristics.is_some()
+        // MySQL accepts MATCH and ignores it; keep MATCH SIMPLE behaviour for FULL too.
+        match foreign_key.match_kind {
+            None
+            | Some(ConstraintReferenceMatchKind::Simple)
+            | Some(ConstraintReferenceMatchKind::Full) => {}
+            Some(ConstraintReferenceMatchKind::Partial) => {
+                return Err(unsupported("foreign key MATCH PARTIAL"));
+            }
+        }
+        if let Some(ConstraintCharacteristics {
+            deferrable,
+            initially,
+            enforced,
+        }) = foreign_key.characteristics
         {
-            return Err(unsupported("foreign key MATCH FULL/PARTIAL and DEFERRABLE"));
+            if deferrable == Some(true) {
+                return Err(unsupported("DEFERRABLE foreign keys"));
+            }
+            if initially == Some(DeferrableInitial::Deferred) {
+                return Err(unsupported("INITIALLY DEFERRED foreign keys"));
+            }
+            if enforced == Some(false) {
+                return Err(unsupported("NOT ENFORCED foreign keys"));
+            }
         }
         Ok(ast::ForeignKeyConstraint {
             name: foreign_key

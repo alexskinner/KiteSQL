@@ -1188,3 +1188,34 @@ drop table keyed
 
 statement ok
 drop table keys
+
+# MATCH SIMPLE/FULL are accepted and ignored; PARTIAL and non-default DEFERRABLE are rejected.
+statement ok
+create table match_p (id int primary key)
+
+statement ok
+create table match_c (id int primary key, p int references match_p match full, index (p))
+
+statement ok
+create table match_c2 (id int primary key, p int references match_p match simple not deferrable initially immediate, index (p))
+
+statement error foreign key MATCH PARTIAL
+create table match_bad (id int primary key, p int references match_p match partial, index (p))
+
+statement error DEFERRABLE foreign keys
+create table match_bad (id int primary key, p int references match_p deferrable, index (p))
+
+statement error INITIALLY DEFERRED foreign keys
+create table match_bad (id int primary key, p int references match_p initially deferred, index (p))
+
+statement error DEFERRABLE foreign keys
+create table match_bad (id int primary key, p int references match_p deferrable initially deferred, index (p))
+
+statement ok
+drop table match_c2
+
+statement ok
+drop table match_c
+
+statement ok
+drop table match_p
