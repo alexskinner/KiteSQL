@@ -765,6 +765,7 @@ mod tests {
             is_overwrite: false,
             identity_zero_generates: false,
             return_rows: true,
+            on_conflict: None,
         });
         assert_eq!(project(insert).command_type(), CommandType::DML);
         assert_eq!(project(Operator::Dummy).command_type(), CommandType::DQL);

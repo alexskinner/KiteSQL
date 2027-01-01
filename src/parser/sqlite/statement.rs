@@ -72,6 +72,7 @@ impl Lower<'_> {
                         .collect(),
                     overwrite,
                     source,
+                    on_conflict: None,
                     returning: returning
                         .iter()
                         .flat_map(|columns| columns.iter())

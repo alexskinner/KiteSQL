@@ -1852,6 +1852,7 @@ mod tests {
                     is_overwrite: true,
                     identity_zero_generates: false,
                     return_rows: false,
+                    on_conflict: None,
                 }),
                 "Insert users, Is Overwrite: true",
             ),

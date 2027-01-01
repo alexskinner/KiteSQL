@@ -24,10 +24,11 @@ use crate::ast::{
     attach_span_if_absent, AlterColumnOperation, AlterTable, AlterTableOperation, Assignment,
     AssignmentTarget, ChangeColumnOption, ColumnDef, ColumnOption, Copy, CreateIndex, CreateTable,
     CreateView, Cte, Delete, Expr, Function, FunctionArg, Ident, IndexColumn, Insert, Join,
-    JoinConstraint, JoinOperator, KeyColumn, Limit, ObjectName, ObjectType, OrderByExpr, Query,
-    Select, SelectItem, SetExpr, SetOperator, Statement, TableAlias, TableConstraint, TableFactor,
-    TableWithJoins, Update, Value, ValueWithSpan, WindowSpec,
+    JoinConstraint, JoinOperator, KeyColumn, Limit, ObjectName, ObjectType, OnConflict,
+    OrderByExpr, Query, Select, SelectItem, SetExpr, SetOperator, Statement, TableAlias,
+    TableConstraint, TableFactor, TableWithJoins, Update, Value, ValueWithSpan, WindowSpec,
 };
+use crate::binder::UpsertContext;
 #[cfg(feature = "copy")]
 use crate::binder::copy::{ExtSource, FileFormat};
 use crate::binder::create_table::check_create_columns;
@@ -51,9 +52,12 @@ use crate::planner::operator::create_table::{
 };
 use crate::planner::operator::join::{JoinCondition, JoinOperator as LJoinOperator, JoinType};
 use crate::planner::operator::mark_apply::MarkApplyQuantifier;
+use crate::planner::operator::insert::OnConflictUpdate;
 use crate::planner::operator::project::ProjectOperator;
 use crate::planner::operator::recursive_cte::{RecursiveCteOperator, RecursiveScanOperator};
 use crate::planner::operator::sort::SortField;
+use crate::planner::operator::table_scan::TableScanOperator;
+use crate::planner::operator::visitor::{walk_plan, OperatorVisitor};
 use crate::planner::operator::{CommandType, Operator};
 use crate::planner::MetaArena;
 use crate::planner::{Childrens, ExprRef, LogicalPlan, PlanArena};
@@ -1508,14 +1512,34 @@ where
 
     fn insert(mut self, insert: &Insert) -> Result<LogicalPlan, DatabaseError> {
         let table_name = sql_table_name(&insert.table_name)?;
+        if insert.overwrite && insert.on_conflict.is_some() {
+            return Err(DatabaseError::UnsupportedStmt(
+                "INSERT OVERWRITE cannot be used with ON CONFLICT".to_string(),
+            ));
+        }
         let mut plan = match insert.source.as_deref() {
             Some(query) => match query.body.as_ref() {
-                SetExpr::Values(rows) => {
-                    self.insert_values(table_name, &insert.columns, rows, insert.overwrite)?
-                }
-                _ => self.insert_query(table_name, &insert.columns, query, insert.overwrite)?,
+                SetExpr::Values(rows) => self.insert_values(
+                    table_name,
+                    &insert.columns,
+                    rows,
+                    insert.overwrite,
+                    insert.on_conflict.as_ref(),
+                )?,
+                _ => self.insert_query(
+                    table_name,
+                    &insert.columns,
+                    query,
+                    insert.overwrite,
+                    insert.on_conflict.as_ref(),
+                )?,
             },
             None if insert.columns.is_empty() => {
+                if insert.on_conflict.is_some() {
+                    return Err(DatabaseError::UnsupportedStmt(
+                        "INSERT DEFAULT VALUES cannot be used with ON CONFLICT".to_string(),
+                    ));
+                }
                 self.insert_defaults(table_name, insert.overwrite)?
             }
             None => {
@@ -1546,6 +1570,7 @@ where
         idents: &[Ident],
         expr_rows: &[Vec<Expr>],
         is_overwrite: bool,
+        on_conflict: Option<&OnConflict>,
     ) -> Result<LogicalPlan, DatabaseError> {
         self.binder.context.allow_default = true;
         let source = self
@@ -1602,13 +1627,19 @@ where
             }
         }
         self.binder.context.allow_default = false;
+        let on_conflict = on_conflict
+            .map(|clause| self.bind_on_conflict(clause, &table_name))
+            .transpose()?;
 
         self.binder.bind_insert_values(
-            &table_name,
-            schema_ref,
-            rows,
-            expr_rows.len(),
-            is_overwrite,
+            crate::binder::insert::InsertValuesParams {
+                table_name: &table_name,
+                targets: schema_ref,
+                rows,
+                row_count: expr_rows.len(),
+                is_overwrite,
+                on_conflict,
+            },
             self.arena,
         )
     }
@@ -1628,6 +1659,7 @@ where
         idents: &[Ident],
         query: &Query,
         is_overwrite: bool,
+        on_conflict: Option<&OnConflict>,
     ) -> Result<LogicalPlan, DatabaseError> {
         let mut input_plan = self.binder.bind_query(query, self.arena)?;
         let input_len = input_plan.output_schema(self.arena).len();
@@ -1660,9 +1692,181 @@ where
             }
             Cow::Owned(targets)
         };
+        let on_conflict = on_conflict
+            .map(|clause| {
+                let table_id = self.binder.context.table_id(&table_name)?;
+                reject_upsert_select_from_target(&input_plan, table_id)?;
+                self.bind_on_conflict(clause, &table_name)
+            })
+            .transpose()?;
+
+        self.binder.bind_insert_query(
+            crate::binder::insert::InsertQueryParams {
+                table_name: &table_name,
+                input_plan,
+                targets: &targets,
+                is_overwrite,
+                on_conflict,
+            },
+            self.arena,
+        )
+    }
+
+    fn bind_on_conflict(
+        &mut self,
+        clause: &OnConflict,
+        table_name: &str,
+    ) -> Result<OnConflictUpdate, DatabaseError> {
+        let table_name_ref: TableName = table_name.into();
+        let source = self
+            .binder
+            .context
+            .source_and_bind(&table_name_ref, None, None, true, self.arena)?
+            .ok_or(DatabaseError::TableNotFound)?;
+        let catalog = self
+            .binder
+            .context
+            .table(table_name)?
+            .ok_or(DatabaseError::TableNotFound)?;
+
+        let conflict_columns = self.bind_conflict_columns(clause, catalog, table_name)?;
+        let excluded_source_id = self.arena.alloc_source();
+        let original_columns = source.schema().to_vec();
+        let mut excluded_columns = Vec::with_capacity(original_columns.len());
+        for (position, &original) in original_columns.iter().enumerate() {
+            let mut excluded = self.arena.column(original).clone();
+            excluded.set_source(excluded_source_id, position as u64, true);
+            excluded_columns.push(self.arena.alloc_column(excluded));
+        }
 
         self.binder
-            .bind_insert_query(&table_name, input_plan, &targets, is_overwrite, self.arena)
+            .context
+            .set_upsert_context(Some(UpsertContext {
+                original_columns: original_columns.clone(),
+                excluded_columns: excluded_columns.clone(),
+            }));
+        let assignments = self.bind_on_conflict_assignments(
+            &clause.assignments,
+            table_name,
+            &original_columns,
+            &excluded_columns,
+        );
+        self.binder.context.set_upsert_context(None);
+        Ok(OnConflictUpdate {
+            conflict_columns,
+            assignments: assignments?,
+        })
+    }
+
+    fn bind_conflict_columns(
+        &self,
+        clause: &OnConflict,
+        catalog: &TableCatalog,
+        table_name: &str,
+    ) -> Result<Vec<usize>, DatabaseError> {
+        if clause.conflict_columns.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut positions = Vec::with_capacity(clause.conflict_columns.len());
+        for ident in &clause.conflict_columns {
+            let name = lower_ident(ident);
+            let (position, _) = catalog.get_column_by_name(&name).ok_or_else(|| {
+                attach_span_if_absent(DatabaseError::column_not_found(name), ident.span)
+            })?;
+            if positions.contains(&position) {
+                return Err(attach_span_if_absent(
+                    DatabaseError::DuplicateColumn(ident.to_string()),
+                    ident.span,
+                ));
+            }
+            positions.push(position);
+        }
+        let matches_primary = catalog.primary_key_indices() == positions.as_slice();
+        let matches_unique = catalog.indexes().any(|index| {
+            let index = self.arena.index(*index);
+            matches!(index.ty, IndexType::Unique)
+                && index
+                    .columns
+                    .iter()
+                    .map(|column| column.position)
+                    .eq(positions.iter().copied())
+        });
+        if !matches_primary && !matches_unique {
+            return Err(DatabaseError::UnsupportedStmt(format!(
+                "ON CONFLICT target for `{table_name}` is not a primary or unique key"
+            )));
+        }
+        Ok(positions)
+    }
+
+    fn bind_on_conflict_assignments(
+        &mut self,
+        assignments: &[Assignment],
+        table_name: &str,
+        original_columns: &[ColumnRef],
+        excluded_columns: &[ColumnRef],
+    ) -> Result<Vec<(usize, ExprRef)>, DatabaseError> {
+        let mut update_exprs = Vec::with_capacity(assignments.len());
+        for Assignment { target, value } in assignments {
+            let AssignmentTarget::ColumnName(name) = target else {
+                return Err(DatabaseError::UnsupportedStmt(
+                    "tuple assignment in ON CONFLICT DO UPDATE".to_string(),
+                ));
+            };
+            let [ident] = name.0.as_slice() else {
+                return Err(DatabaseError::UnsupportedStmt(
+                    "qualified column names in ON CONFLICT DO UPDATE SET".to_string(),
+                ));
+            };
+            let column_index = match self.binder.bind_column_ref_from_identifiers(
+                slice::from_ref(ident),
+                Some(table_name),
+                self.arena,
+            )? {
+                ScalarExpression::ColumnRef { column, .. } => original_columns
+                    .iter()
+                    .position(|&original| self.arena.same_column(original, column))
+                    .ok_or_else(|| DatabaseError::column_not_found(ident.to_string()))?,
+                _ => {
+                    return Err(attach_span_if_absent(
+                        DatabaseError::invalid_column(ident.to_string()),
+                        ident.span,
+                    ))
+                }
+            };
+            if self.arena.column(original_columns[column_index]).is_identity() {
+                return Err(DatabaseError::UnsupportedStmt(format!(
+                    "cannot update identity column `{}`",
+                    ident
+                )));
+            }
+            if update_exprs
+                .iter()
+                .any(|(updated, _)| *updated == column_index)
+            {
+                return Err(DatabaseError::UnsupportedStmt(format!(
+                    "multiple assignments to the same column `{}`",
+                    ident
+                )));
+            }
+
+            let value = self.binder.bind_expr(value, self.arena)?;
+            let mut value = self.arena.alloc_expression(value);
+            UpsertPositionBinder {
+                original_columns,
+                excluded_columns,
+            }
+            .visit(&mut value, self.arena)?;
+            expression::BindEvaluator.visit(&mut value, self.arena)?;
+            let datatype = self
+                .arena
+                .column(original_columns[column_index])
+                .datatype()
+                .clone();
+            value = value.type_cast(Cow::Owned(datatype), false, self.arena)?;
+            update_exprs.push((column_index, value));
+        }
+        Ok(update_exprs)
     }
 
     fn update(self, update: &Update) -> Result<LogicalPlan, DatabaseError> {
@@ -2044,6 +2248,67 @@ where
         let table_name = into.map(lower_case_name).transpose()?;
         self.insert_into(table_name.as_deref())
     }
+}
+
+/// Existing-row column `i` reads slot `i`; proposed-row column `i` reads slot `n + i`.
+struct UpsertPositionBinder<'c> {
+    original_columns: &'c [ColumnRef],
+    excluded_columns: &'c [ColumnRef],
+}
+
+impl<A: MetaArena + ?Sized> ExprVisitorMut<A> for UpsertPositionBinder<'_> {
+    fn visit_column_ref(
+        &mut self,
+        column: &mut ColumnRef,
+        position: &mut usize,
+        arena: &mut A,
+    ) -> Result<(), DatabaseError> {
+        if let Some(i) = self.excluded_columns.iter().position(|c| c == column) {
+            *position = self.original_columns.len() + i;
+            return Ok(());
+        }
+        match self
+            .original_columns
+            .iter()
+            .position(|c| arena.same_column(*c, *column))
+        {
+            Some(i) => {
+                *position = i;
+                Ok(())
+            }
+            None => Err(DatabaseError::UnsupportedStmt(format!(
+                "ON CONFLICT DO UPDATE can only read the target table, not `{}`",
+                arena.column(*column).name()
+            ))),
+        }
+    }
+}
+
+fn reject_upsert_select_from_target(
+    plan: &LogicalPlan,
+    table_id: crate::catalog::TableId,
+) -> Result<(), DatabaseError> {
+    struct FindTarget {
+        table_id: crate::catalog::TableId,
+        found: bool,
+    }
+    impl<'a> OperatorVisitor<'a> for FindTarget {
+        fn visit_table_scan(&mut self, op: &'a TableScanOperator) -> Result<(), DatabaseError> {
+            self.found |= op.table_id == self.table_id;
+            Ok(())
+        }
+    }
+    let mut visitor = FindTarget {
+        table_id,
+        found: false,
+    };
+    walk_plan(&mut visitor, plan)?;
+    if visitor.found {
+        return Err(DatabaseError::UnsupportedStmt(
+            "INSERT ON CONFLICT cannot SELECT from the target table".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn sql_table_name(name: &ObjectName) -> Result<TableName, DatabaseError> {
@@ -2702,6 +2967,11 @@ impl<'a, 'parent, T: StorageTransaction, A: AsRef<[(usize, LogicalType)]>, D: Sq
         bind_table_name: Option<&str>,
         arena: &mut PlanArena,
     ) -> Result<ScalarExpression, DatabaseError> {
+        if let (Some(upsert), [table, column]) = (self.context.upsert_context(), idents) {
+            if lower_ident(table) == "excluded" {
+                return upsert.excluded_column(&lower_ident(column), arena);
+            }
+        }
         let full_name = match idents {
             [column] => (None, lower_ident(column)),
             [table, column] => (Some(lower_ident(table)), lower_ident(column)),

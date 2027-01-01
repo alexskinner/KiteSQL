@@ -774,6 +774,7 @@ pub(crate) mod tests {
                 is_overwrite: false,
                 identity_zero_generates: false,
                 return_rows: false,
+                on_conflict: None,
             }),
             Operator::Update(UpdateOperator {
                 table: crate::catalog::table::DmlTable::default(),

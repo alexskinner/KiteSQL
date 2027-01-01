@@ -19,7 +19,7 @@ use crate::catalog::ColumnRef;
 use crate::dialect::SqlDialect;
 use crate::errors::DatabaseError;
 use crate::expression::ScalarExpression;
-use crate::planner::operator::insert::InsertOperator;
+use crate::planner::operator::insert::{InsertOperator, OnConflictUpdate};
 use crate::planner::operator::values::ValuesOperator;
 use crate::planner::operator::Operator;
 use crate::planner::{Childrens, ExprRef, LogicalPlan, PlanArena};
@@ -27,6 +27,23 @@ use crate::storage::StorageTransaction;
 use crate::types::tuple::Schema;
 use crate::types::value::DataValue;
 use crate::types::LogicalType;
+
+pub(crate) struct InsertValuesParams<'a> {
+    pub table_name: &'a str,
+    pub targets: Schema,
+    pub rows: Vec<ExprRef>,
+    pub row_count: usize,
+    pub is_overwrite: bool,
+    pub on_conflict: Option<OnConflictUpdate>,
+}
+
+pub(crate) struct InsertQueryParams<'a> {
+    pub table_name: &'a str,
+    pub input_plan: LogicalPlan,
+    pub targets: &'a [ColumnRef],
+    pub is_overwrite: bool,
+    pub on_conflict: Option<OnConflictUpdate>,
+}
 
 impl<'a, T: StorageTransaction, A: AsRef<[(usize, LogicalType)]>, D: SqlDialect>
     Binder<'a, '_, T, A, D>
@@ -56,13 +73,17 @@ impl<'a, T: StorageTransaction, A: AsRef<[(usize, LogicalType)]>, D: SqlDialect>
 
     pub(crate) fn bind_insert_values(
         &mut self,
-        table_name: &str,
-        targets: Schema,
-        rows: Vec<ExprRef>,
-        row_count: usize,
-        is_overwrite: bool,
+        params: InsertValuesParams<'_>,
         arena: &mut PlanArena<'_>,
     ) -> Result<LogicalPlan, DatabaseError> {
+        let InsertValuesParams {
+            table_name,
+            targets,
+            rows,
+            row_count,
+            is_overwrite,
+            on_conflict,
+        } = params;
         let (table, sources) = self.insert_table(table_name, &targets, arena)?;
         let mut values = Vec::with_capacity(row_count * table.columns.len());
         for row in rows.chunks(targets.len()) {
@@ -75,7 +96,7 @@ impl<'a, T: StorageTransaction, A: AsRef<[(usize, LogicalType)]>, D: SqlDialect>
         }
         let values_plan = self.bind_values(values, row_count, table.columns.clone());
 
-        Ok(self.insert_plan(table, is_overwrite, values_plan))
+        Ok(self.insert_plan(table, is_overwrite, on_conflict, values_plan))
     }
 
     /// `INSERT INTO .. DEFAULT VALUES`: one row made of the column defaults.
@@ -92,16 +113,23 @@ impl<'a, T: StorageTransaction, A: AsRef<[(usize, LogicalType)]>, D: SqlDialect>
         }
         let values_plan = self.bind_values(values, 1, table.columns.clone());
 
-        Ok(self.insert_plan(table, is_overwrite, values_plan))
+        Ok(self.insert_plan(table, is_overwrite, None, values_plan))
     }
 
-    fn insert_plan(&self, table: DmlTable, is_overwrite: bool, input: LogicalPlan) -> LogicalPlan {
+    fn insert_plan(
+        &self,
+        table: DmlTable,
+        is_overwrite: bool,
+        on_conflict: Option<OnConflictUpdate>,
+        input: LogicalPlan,
+    ) -> LogicalPlan {
         LogicalPlan::new(
             Operator::Insert(InsertOperator {
                 table,
                 is_overwrite,
                 identity_zero_generates: self.context.dialect.identity_zero_generates(),
                 return_rows: false,
+                on_conflict,
             }),
             Childrens::Only(Box::new(input)),
         )
@@ -109,12 +137,16 @@ impl<'a, T: StorageTransaction, A: AsRef<[(usize, LogicalType)]>, D: SqlDialect>
 
     pub(crate) fn bind_insert_query(
         &mut self,
-        table_name: &str,
-        mut input_plan: LogicalPlan,
-        targets: &[ColumnRef],
-        is_overwrite: bool,
+        params: InsertQueryParams<'_>,
         arena: &mut PlanArena<'_>,
     ) -> Result<LogicalPlan, DatabaseError> {
+        let InsertQueryParams {
+            table_name,
+            mut input_plan,
+            targets,
+            is_overwrite,
+            on_conflict,
+        } = params;
         let (table, sources) = self.insert_table(table_name, targets, arena)?;
         // Project the input to all columns in table order, filling in defaults.
         let mut projection = Vec::with_capacity(table.columns.len());
@@ -129,7 +161,7 @@ impl<'a, T: StorageTransaction, A: AsRef<[(usize, LogicalType)]>, D: SqlDialect>
         }
         let input_plan = self.bind_project(input_plan, projection, arena)?;
 
-        Ok(self.insert_plan(table, is_overwrite, input_plan))
+        Ok(self.insert_plan(table, is_overwrite, on_conflict, input_plan))
     }
 
     pub(crate) fn bind_returning(

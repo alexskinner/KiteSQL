@@ -21,6 +21,7 @@ pub(crate) mod delete;
 pub(crate) mod foreign_key;
 pub(crate) mod insert;
 pub(crate) mod update;
+pub(crate) mod upsert;
 
 use crate::catalog::table::DmlTable;
 use crate::catalog::{TableCatalog, TableId};

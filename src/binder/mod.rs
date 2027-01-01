@@ -41,7 +41,7 @@ mod drop_table;
 mod drop_view;
 mod explain;
 pub mod expr;
-mod insert;
+pub(crate) mod insert;
 mod parser;
 mod select;
 mod show_table;
@@ -261,6 +261,31 @@ pub(crate) struct BoundScalarQuery {
     param_bindings: Vec<(ScalarQueryRef, ExprRef)>,
 }
 
+/// Proposed-row columns for `ON CONFLICT .. DO UPDATE` (`EXCLUDED.col`).
+pub(crate) struct UpsertContext {
+    pub(crate) original_columns: Vec<ColumnRef>,
+    pub(crate) excluded_columns: Vec<ColumnRef>,
+}
+
+impl UpsertContext {
+    /// The proposed row's columns follow the existing row's, so column `i` is at `n + i`.
+    pub(crate) fn excluded_column(
+        &self,
+        name: &str,
+        arena: &PlanArena<'_>,
+    ) -> Result<ScalarExpression, DatabaseError> {
+        let position = self
+            .original_columns
+            .iter()
+            .position(|column| arena.column(*column).name() == name)
+            .ok_or_else(|| DatabaseError::column_not_found(name.to_string()))?;
+        Ok(ScalarExpression::column_expr(
+            self.excluded_columns[position],
+            self.original_columns.len() + position,
+        ))
+    }
+}
+
 pub struct BinderContext<'a, T: StorageTransaction, D: SqlDialect> {
     pub(crate) scala_functions: &'a ScalaFunctions,
     pub(crate) table_functions: &'a TableFunctions,
@@ -292,6 +317,7 @@ pub struct BinderContext<'a, T: StorageTransaction, D: SqlDialect> {
     scalar_queries: Vec<BoundScalarQuery>,
     capture_scalar_outer: bool,
     scalar_outer_bindings: Vec<(ScalarQueryRef, ExprRef)>,
+    upsert_context: Option<UpsertContext>,
 
     bind_step: QueryBindStep,
     pub(crate) allow_default: bool,
@@ -365,6 +391,7 @@ impl<'a, T: StorageTransaction, D: SqlDialect> BinderContext<'a, T, D> {
             scalar_queries: Vec::new(),
             capture_scalar_outer: false,
             scalar_outer_bindings: Vec::new(),
+            upsert_context: None,
             has_join_outer_ref: false,
             allow_default: false,
         }
@@ -398,6 +425,7 @@ impl<'a, T: StorageTransaction, D: SqlDialect> BinderContext<'a, T, D> {
             scalar_queries: Vec::new(),
             capture_scalar_outer: false,
             scalar_outer_bindings: Vec::new(),
+            upsert_context: None,
             has_join_outer_ref: false,
             allow_default: self.allow_default,
         }
@@ -469,6 +497,14 @@ impl<'a, T: StorageTransaction, D: SqlDialect> BinderContext<'a, T, D> {
 
     pub fn step_now(&self) -> QueryBindStep {
         self.bind_step
+    }
+
+    pub(crate) fn upsert_context(&self) -> Option<&UpsertContext> {
+        self.upsert_context.as_ref()
+    }
+
+    pub(crate) fn set_upsert_context(&mut self, context: Option<UpsertContext>) {
+        self.upsert_context = context;
     }
 
     pub fn sub_query(&mut self, sub_query: SubQueryType) {

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::catalog::table::DmlTable;
-use crate::planner::{fmt_table, Explain, MetaArena};
+use crate::planner::{fmt_table, Explain, ExprRef, MetaArena};
 use crate::types::visitor::TypeDisplayVisitor;
 use kite_sql_serde_macros::ReferenceSerialization;
 
@@ -25,6 +25,18 @@ pub struct InsertOperator {
     /// Output each written row, in the table's columns, instead of the inserted count, for
     /// the `Project` that `RETURNING` binds over it.
     pub return_rows: bool,
+    pub on_conflict: Option<OnConflictUpdate>,
+}
+
+/// `ON CONFLICT [(cols)] DO UPDATE SET ...`
+///
+/// Values are evaluated against the existing row (`0..n`) followed by the proposed row
+/// (`n..2n`). Unqualified column refs read the existing row; `EXCLUDED.col` reads the proposed
+/// row. An empty `conflict_columns` matches any primary or unique key, as in MySQL.
+#[derive(Debug, PartialEq, Eq, Clone, Hash, ReferenceSerialization)]
+pub struct OnConflictUpdate {
+    pub conflict_columns: Vec<usize>,
+    pub assignments: Vec<(usize, ExprRef)>,
 }
 
 impl Explain for InsertOperator {
@@ -36,6 +48,10 @@ impl Explain for InsertOperator {
     ) -> std::fmt::Result {
         f.write_str("Insert ")?;
         fmt_table(self.table.table_id, arena, f)?;
-        write!(f, ", Is Overwrite: {}", self.is_overwrite)
+        write!(f, ", Is Overwrite: {}", self.is_overwrite)?;
+        if self.on_conflict.is_some() {
+            f.write_str(", On Conflict: Do Update")?;
+        }
+        Ok(())
     }
 }

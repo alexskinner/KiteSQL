@@ -349,6 +349,7 @@ If `unsafe_txdb_checkpoint` is not enabled, `build_rocksdb()` returns an explici
 ### DML
 - [x] Insert
 - [x] Insert Overwrite
+- [x] Insert `ON CONFLICT [(cols)] DO UPDATE SET ...` (optional target; `EXCLUDED.col`; no `DO NOTHING` / `WHERE` / select from the target table in v1)
 - [x] Update
 - [x] Delete
 - [x] Analyze

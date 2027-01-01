@@ -224,14 +224,18 @@ impl Lower<'_> {
             on,
             ..
         } = insert;
-        if let Some(on) = on {
-            let clause = match on {
-                OnInsert::OnConflict(_) => "ON CONFLICT",
-                OnInsert::DuplicateKeyUpdate(_) => "ON DUPLICATE KEY UPDATE",
-                _ => "conflict clause",
-            };
-            return Err(unsupported(format!("INSERT {clause} is not supported")));
-        }
+        let on_conflict = match on {
+            None => None,
+            Some(OnInsert::OnConflict(conflict)) => Some(self.on_conflict(conflict)?),
+            Some(OnInsert::DuplicateKeyUpdate(_)) => {
+                return Err(unsupported(
+                    "INSERT ON DUPLICATE KEY UPDATE is not supported",
+                ))
+            }
+            Some(_) => {
+                return Err(unsupported("INSERT conflict clause is not supported"));
+            }
+        };
         if !assignments.is_empty() {
             return Err(unsupported("INSERT .. SET is not supported"));
         }
@@ -249,10 +253,51 @@ impl Lower<'_> {
             source: source
                 .map(|source| self.query(*source).map(Box::new))
                 .transpose()?,
+            on_conflict,
             returning: returning
                 .into_iter()
                 .flatten()
                 .map(|item| self.select_item(item))
+                .collect::<Result<_, _>>()?,
+        })
+    }
+
+    fn on_conflict(
+        &self,
+        conflict: sqlparser::ast::OnConflict,
+    ) -> Result<ast::OnConflict, DatabaseError> {
+        use sqlparser::ast::{ConflictTarget, OnConflictAction};
+
+        let conflict_columns = match conflict.conflict_target {
+            None => Vec::new(),
+            Some(ConflictTarget::Columns(columns)) => self.idents(columns),
+            Some(ConflictTarget::OnConstraint(_)) => {
+                return Err(unsupported(
+                    "INSERT ON CONFLICT ON CONSTRAINT is not supported",
+                ))
+            }
+        };
+        let OnConflictAction::DoUpdate(update) = conflict.action else {
+            return Err(unsupported(
+                "INSERT ON CONFLICT DO NOTHING is not supported",
+            ));
+        };
+        if update.selection.is_some() {
+            return Err(unsupported(
+                "INSERT ON CONFLICT DO UPDATE WHERE is not supported",
+            ));
+        }
+        if update.assignments.is_empty() {
+            return Err(unsupported(
+                "INSERT ON CONFLICT DO UPDATE requires at least one assignment",
+            ));
+        }
+        Ok(ast::OnConflict {
+            conflict_columns,
+            assignments: update
+                .assignments
+                .into_iter()
+                .map(|assignment| self.assignment(assignment))
                 .collect::<Result<_, _>>()?,
         })
     }

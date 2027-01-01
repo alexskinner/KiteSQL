@@ -13,16 +13,17 @@
 // limitations under the License.
 
 use crate::catalog::table::DmlTable;
-use crate::catalog::{ColumnRef, TableId};
+use crate::catalog::{ColumnRef, TableCatalog, TableId};
 use crate::errors::DatabaseError;
 use crate::execution::dml::foreign_key::{check_children, check_parents, ParentChange};
+use crate::execution::dml::upsert::{apply_upsert, find_conflict};
 use crate::execution::dml::{write_index_entries, IndexWrite};
 #[cfg(feature = "spill")]
 use crate::execution::spill::SpillVec;
 use crate::execution::{
     build_read, ExecBuilder, ExecContext, ExecNode, ExecutorNode, WriteExecutor,
 };
-use crate::planner::operator::insert::InsertOperator;
+use crate::planner::operator::insert::{InsertOperator, OnConflictUpdate};
 use crate::planner::LogicalPlan;
 use crate::planner::{ExecMetaArena, MetaArena};
 use crate::storage::StorageTransaction;
@@ -46,6 +47,7 @@ pub struct Insert<'a> {
     is_overwrite: bool,
     identity_zero_generates: bool,
     return_rows: bool,
+    on_conflict: Option<&'a OnConflictUpdate>,
     returned: Option<<ReturnedRows as IntoIterator>::IntoIter>,
 }
 
@@ -59,6 +61,7 @@ impl<'a> WriteExecutor<'a> for Insert<'a> {
                 is_overwrite,
                 identity_zero_generates,
                 return_rows,
+                on_conflict,
             },
             input_plan,
         ): Self::Input,
@@ -74,6 +77,7 @@ impl<'a> WriteExecutor<'a> for Insert<'a> {
             is_overwrite: *is_overwrite,
             identity_zero_generates: *identity_zero_generates,
             return_rows: *return_rows,
+            on_conflict: on_conflict.as_ref(),
             returned: None,
         }))
     }
@@ -110,6 +114,7 @@ impl<'a, T: StorageTransaction + 'a> ExecutorNode<'a, T> for Insert<'a> {
             is_overwrite,
             identity_zero_generates,
             return_rows,
+            on_conflict,
             returned,
             ..
         } = self;
@@ -146,13 +151,41 @@ impl<'a, T: StorageTransaction + 'a> ExecutorNode<'a, T> for Insert<'a> {
                 }
                 tuple[i] = value;
             }
-            CheckConstraint::check_row(&table.checks, plan_arena, &*tuple)?;
-            check_parents(arena, plan_arena, catalog, catalog.foreign_keys(), &*tuple).await?;
-
             tuple.set_pk(Some(Tuple::primary_projection(
                 &table.primary_key_indices,
                 &*tuple,
             )));
+
+            if let Some(on_conflict) = *on_conflict {
+                if let Some(conflict_id) = find_conflict(
+                    arena,
+                    plan_arena,
+                    table,
+                    &*tuple,
+                    &on_conflict.conflict_columns,
+                )
+                .await?
+                {
+                    let written = apply_upsert(
+                        arena,
+                        plan_arena,
+                        table,
+                        catalog,
+                        &*tuple,
+                        &conflict_id,
+                        &on_conflict.assignments,
+                    )
+                    .await?;
+                    inserted_count += 1;
+                    if *return_rows {
+                        push_returned(&mut returned_rows, written)?;
+                    }
+                    continue;
+                }
+            }
+
+            CheckConstraint::check_row(&table.checks, plan_arena, &*tuple)?;
+            check_parents(arena, plan_arena, catalog, catalog.foreign_keys(), &*tuple).await?;
             if *is_overwrite {
                 remove_existing_for_overwrite(arena, plan_arena, table, catalog, &*tuple).await?;
             }
@@ -180,10 +213,8 @@ impl<'a, T: StorageTransaction + 'a> ExecutorNode<'a, T> for Insert<'a> {
                 .await?;
             inserted_count += 1;
             if *return_rows {
-                #[cfg(feature = "spill")]
-                returned_rows.push(tuple.take_values())?;
-                #[cfg(not(feature = "spill"))]
-                returned_rows.push(tuple.take_values());
+                push_returned(&mut returned_rows, mem::take(tuple))?;
+                *tuple = TupleImpl::from(Tuple::new(None, Vec::with_capacity(table.columns_len)));
             }
         }
         Identity::save(identity, arena, plan_arena).await?;
@@ -214,11 +245,20 @@ impl Insert<'_> {
 }
 
 #[maybe_async]
+fn push_returned(returned_rows: &mut ReturnedRows, mut written: TupleImpl) -> Result<(), DatabaseError> {
+    #[cfg(feature = "spill")]
+    returned_rows.push(written.take_values())?;
+    #[cfg(not(feature = "spill"))]
+    returned_rows.push(written.take_values());
+    Ok(())
+}
+
+#[maybe_async]
 async fn remove_existing_for_overwrite<'a, T, M>(
     arena: &mut ExecContext<'_, 'a, '_, T>,
     plan_arena: &M,
     table: &DmlTable,
-    catalog: &crate::catalog::TableCatalog,
+    catalog: &TableCatalog,
     tuple: &TupleImpl,
 ) -> Result<(), DatabaseError>
 where

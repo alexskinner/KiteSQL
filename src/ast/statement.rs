@@ -63,8 +63,18 @@ pub struct Insert {
     pub overwrite: bool,
     /// `None` is `INSERT INTO .. DEFAULT VALUES`: one row of defaults.
     pub source: Option<Box<Query>>,
+    /// `ON CONFLICT [(cols)] DO UPDATE SET ...`
+    pub on_conflict: Option<OnConflict>,
     /// `RETURNING`: evaluated on each row as it was written.
     pub returning: Vec<SelectItem>,
+}
+
+/// `ON CONFLICT [(cols)] DO UPDATE SET assignments`
+#[derive(Debug, Clone, PartialEq)]
+pub struct OnConflict {
+    /// Columns of the unique or primary key to match; empty means any of them.
+    pub conflict_columns: Vec<Ident>,
+    pub assignments: Vec<Assignment>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
