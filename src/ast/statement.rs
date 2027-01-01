@@ -119,6 +119,9 @@ pub enum ColumnOption {
     Unique,
     Default(Expr),
     Identity,
+    /// `COLLATE name` on a column; a dialect may treat some names as byte-wise
+    /// (`SqlDialect::is_binary_collation`).
+    Collation(Ident),
     Check(Box<CheckConstraint>),
     ForeignKey(Box<ForeignKeyConstraint>),
 }

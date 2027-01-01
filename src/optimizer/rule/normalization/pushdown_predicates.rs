@@ -434,6 +434,14 @@ pub(crate) fn is_index_covers(
     arena: &PlanArena,
 ) -> bool {
     let index_meta = arena.index(index);
+    // Keys of a table created under a text collation hold the collation key, not the text.
+    if arena
+        .table(index_meta.table_id)
+        .and_then(|table| table.text_collation())
+        .is_some_and(|meta| meta.folds_keys())
+    {
+        return false;
+    }
     !index_meta.has_prefix()
         && columns.all(|column| covering_idx(column, index_meta, arena).is_some())
 }

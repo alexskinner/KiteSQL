@@ -56,23 +56,40 @@ impl<'a, T: StorageTransaction + 'a> ExecutorNode<'a, T> for CreateTable<'a> {
             indexes,
             checks,
             foreign_keys,
+            binary_text_columns,
             if_not_exists,
         } = self.op;
 
-        let (transaction, table_codec) = arena.transaction_codec_mut();
-        let table = transaction
-            .create_table(
-                table_codec,
-                plan_arena,
-                table_name.clone(),
-                columns.clone(),
-                composite_unique_keys,
-                indexes,
-                *if_not_exists,
-            )
-            .await?;
+        let table = {
+            let (transaction, table_codec) = arena.transaction_codec_mut();
+            transaction
+                .create_table(
+                    table_codec,
+                    plan_arena,
+                    table_name.clone(),
+                    columns.clone(),
+                    composite_unique_keys,
+                    indexes,
+                    *if_not_exists,
+                )
+                .await?
+        };
         if let Some(mut table) = table {
-            transaction.create_checks(table_codec, plan_arena, &mut table, checks)?;
+            if !binary_text_columns.is_empty() {
+                let (transaction, table_codec) = arena.transaction_codec_mut();
+                transaction
+                    .set_binary_text_columns(
+                        table_codec,
+                        plan_arena,
+                        &mut table,
+                        binary_text_columns,
+                    )
+                    .await?;
+            }
+            {
+                let (transaction, table_codec) = arena.transaction_codec_mut();
+                transaction.create_checks(table_codec, plan_arena, &mut table, checks)?;
+            }
             for foreign_key in foreign_keys {
                 let (transaction, table_codec) = arena.transaction_codec_mut();
                 let (update, _) = transaction.create_foreign_key(

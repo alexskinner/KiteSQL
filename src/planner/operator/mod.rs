@@ -1546,6 +1546,7 @@ mod tests {
             indexes: Vec::new(),
             checks: Vec::new(),
             foreign_keys: Vec::new(),
+            binary_text_columns: Vec::new(),
             if_not_exists: false,
         });
         assert!(referenced_columns(&create_table, &mut arena)?.is_empty());
@@ -1740,6 +1741,7 @@ mod tests {
                     indexes: Vec::new(),
                     checks: Vec::new(),
                     foreign_keys: Vec::new(),
+                    binary_text_columns: Vec::new(),
                     if_not_exists: true,
                 }),
                 "Create users -> [id, name], If Not Exists: true",

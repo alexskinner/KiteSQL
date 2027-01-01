@@ -1993,11 +1993,14 @@ impl<'a: 'b, 'b, T: StorageTransaction, A: AsRef<[(usize, LogicalType)]>, D: Sql
     pub(crate) fn bind_sort(
         &mut self,
         children: LogicalPlan,
-        sort_fields: Vec<SortField>,
+        mut sort_fields: Vec<SortField>,
         arena: &mut PlanArena,
     ) -> Result<LogicalPlan, DatabaseError> {
         let children = self.bind_scalar_queries(children, &[QueryBindStep::Sort], arena)?;
         self.context.step(QueryBindStep::Sort);
+        for field in sort_fields.iter_mut() {
+            Self::binary_text_operands(std::slice::from_mut(&mut field.expr), arena)?;
+        }
         Ok(LogicalPlan::new(
             Operator::Sort(SortOperator { sort_fields }),
             Childrens::Only(Box::new(children)),

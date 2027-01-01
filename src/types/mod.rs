@@ -14,6 +14,7 @@
 
 pub mod bitset;
 pub mod cast_safety;
+pub mod collation;
 pub mod constraint;
 pub mod evaluator;
 pub mod index;

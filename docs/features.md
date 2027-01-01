@@ -464,6 +464,35 @@ The `SqlDialect` trait methods:
 - `boolean_text()` — Optional hook to choose the text of a boolean in `CAST(.. AS CHAR)` or `CAST(.. AS VARCHAR)` (default `'true'`/`'false'`)
 - `begin_commits_active_transaction()` — Optional hook to make `BEGIN` in a `Session` commit the open transaction and start a new one (default: rejected)
 - `type_visitor()` — Optional hook returning a `TypeDisplayVisitor` (`kite_sql::types::visitor`) that writes the type names `DESCRIBE` and `EXPLAIN` show; override only the `visit_*` methods of the types to rename (default: KiteSQL's own names, such as `Integer`). Result column names keep KiteSQL's names
+- `text_collation()` — Optional hook returning a `TextCollation` (`kite_sql::types::collation`): a name and a comparison-key function. Strings with equal keys are then equal, and strings order by their keys, in `=`, `<>`, `<`, `IN`, `BETWEEN`, `ORDER BY`, `GROUP BY`, `DISTINCT`, joins, `MIN`/`MAX` and unique keys (`None`, the default, compares byte-wise)
+- `is_binary_collation()` — Optional hook: whether a column declared `COLLATE name` keeps byte-wise comparisons under `text_collation` (default: none)
+
+By default text compares byte-wise. A dialect can return a `TextCollation` from `text_collation`:
+
+```rust
+use kite_sql::types::collation::TextCollation;
+use std::borrow::Cow;
+
+fn lower(text: &str) -> Cow<'_, str> {
+    Cow::Owned(text.to_lowercase())
+}
+
+impl SqlDialect for MyDialect {
+    fn text_collation(&self) -> Option<TextCollation> {
+        Some(TextCollation::new("lower", lower))
+    }
+
+    fn is_binary_collation(&self, name: &str) -> bool {
+        name.eq_ignore_ascii_case("binary")
+    }
+    // ...
+}
+```
+
+- A table created under a collation keeps the key in its primary key and index keys, so a unique key rejects `'SMITH'` next to `'Smith'` and a lookup for `'smith'` finds `'Smith'`. Such a table is marked with the collation's name, and a dialect with another collation (or none) refuses it. Index keys hold the key, not the text, so such a table never answers text columns from an index alone.
+- A table created without a collation keeps byte-wise keys: its key lookups and unique keys stay byte-wise until the table is recreated, while its other comparisons use the collation.
+- A column declared with a collation for which `is_binary_collation` holds compares byte-wise in comparisons, `IN`, `BETWEEN`, `ORDER BY` and `COUNT(DISTINCT …)`. A table with such a column in its primary key or a unique key keeps byte-wise keys.
+- The collation is per statement and per thread: it is installed when the statement is bound, and the statement runs on that thread.
 
 `DataTypeMapper::map_data_type()` maps types inside expressions (`CAST`, typed literals); `map_column_type()` maps the types of column definitions and defaults to `map_data_type()`. `ColumnOptionMapper::map_column_option()` gets each column option with its table, column and type, and returns whether to skip it or convert it as KiteSQL does; SQLite's `INTEGER PRIMARY KEY AUTOINCREMENT` does not reach it: the SQLite parser converts it to an identity primary key itself.
 

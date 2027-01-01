@@ -339,6 +339,20 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
         value_ty: Vec<IndexValType>,
         ty: IndexType,
     ) -> Result<IndexMetaRef, DatabaseError> {
+        if let Some(meta) = table.text_collation() {
+            if meta.folds_keys()
+                && matches!(ty, IndexType::Unique)
+                && columns
+                    .iter()
+                    .any(|column| meta.binary_columns.contains(&column.id))
+            {
+                return Err(DatabaseError::UnsupportedStmt(format!(
+                    "a unique index over a byte-wise text column of `{}`, whose keys \
+                     hold its collation's keys: declare it when the table is created",
+                    table.name()
+                )));
+            }
+        }
         let index_ref = table.add_index_meta(index_name, columns, value_ty, ty, plan_arena)?;
         let index_meta = plan_arena.index(index_ref);
         table_codec.with_index_meta(
@@ -891,7 +905,64 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
             })?;
         }
 
+        // A table created under a text collation stores its keys; record which one.
+        if let Some(collation) = crate::types::collation::active() {
+            let meta = crate::catalog::TextCollationMeta {
+                name: collation.name().into(),
+                raw_keys: false,
+                binary_columns: Default::default(),
+            };
+            self.write_text_collation(table_codec, table_catalog.id(), &meta)
+                .await?;
+            table_catalog.set_text_collation(Some(meta));
+        }
+
         Ok(Some(table_catalog))
+    }
+
+    /// Records `column_names` of a table created under a text collation as byte-wise text
+    /// columns (declared with a binary collation).
+    async fn set_binary_text_columns(
+        &mut self,
+        table_codec: &mut TableCodec,
+        plan_arena: &(dyn MetaArena + '_),
+        table: &mut TableCatalog,
+        column_names: &[String],
+    ) -> Result<(), DatabaseError> {
+        let Some(mut meta) = table.text_collation().cloned() else {
+            return Ok(());
+        };
+        for name in column_names {
+            if let Some((_, column)) = table.get_column_by_name(name) {
+                if let Some(column_id) = plan_arena.column(column).id() {
+                    meta.binary_columns.insert(column_id);
+                }
+            }
+        }
+        // A unique key over a byte-wise column must stay unique by bytes.
+        meta.raw_keys = table.indexes().any(|index| {
+            let index = plan_arena.index(*index);
+            matches!(index.ty, IndexType::PrimaryKey { .. } | IndexType::Unique)
+                && index
+                    .column_ids()
+                    .any(|id| meta.binary_columns.contains(&id))
+        });
+        self.write_text_collation(table_codec, table.id(), &meta)
+            .await?;
+        table.set_text_collation(Some(meta));
+        Ok(())
+    }
+
+    async fn write_text_collation(
+        &mut self,
+        table_codec: &mut TableCodec,
+        table_id: TableId,
+        meta: &crate::catalog::TextCollationMeta,
+    ) -> Result<(), DatabaseError> {
+        let bytes = meta.encode();
+        table_codec
+            .with_text_collation(table_id, async |key| self.set(key, &bytes))
+            .await
     }
 
     fn create_checks(
@@ -1255,6 +1326,10 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
         table_codec.with_table_name(table_id, None, |key, _| self.remove(key))?;
 
         table_codec
+            .with_text_collation(table_id, async |key| self.remove(key))
+            .await?;
+
+        table_codec
             .with_root_table(table_name.as_ref(), None, plan_arena, async |key, _| {
                 self.remove(key)
             })
@@ -1456,7 +1531,7 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
             return Ok(None);
         };
         let referenced_by = self.referenced_by(table_codec, meta.id).await?;
-        TableCatalog::reload(
+        let mut table = TableCatalog::reload(
             meta.id,
             meta.table_name,
             columns.into_iter(),
@@ -1464,8 +1539,19 @@ pub trait StorageTransaction: Sized + MaybeSend + MaybeSync + MaybeStatic {
             constraints,
             referenced_by,
             arena,
-        )
-        .map(Some)
+        )?;
+        let text_collation = table_codec
+            .with_text_collation(table.id(), async |key| {
+                match self.get_borrowed(key).await? {
+                    Some(bytes) => {
+                        crate::catalog::TextCollationMeta::decode(bytes.as_ref()).map(Some)
+                    }
+                    None => Ok(None),
+                }
+            })
+            .await?;
+        table.set_text_collation(text_collation);
+        Ok(Some(table))
     }
 
     async fn referenced_by(

@@ -918,7 +918,22 @@ where
             &mut indexes,
         )?;
 
-        self.binder.bind_create_table(
+        let binary_text_columns = create
+            .columns
+            .iter()
+            .filter(|column| {
+                column.options.iter().any(|option| {
+                    matches!(
+                        option,
+                        ColumnOption::Collation(name)
+                            if self.binder.context.dialect.is_binary_collation(&name.value)
+                    )
+                })
+            })
+            .map(|column| lower_ident(&column.name).into_owned())
+            .collect::<Vec<_>>();
+
+        let mut plan = self.binder.bind_create_table(
             table_name,
             columns,
             composite_unique_keys,
@@ -926,7 +941,11 @@ where
             checks,
             foreign_keys,
             create.if_not_exists,
-        )
+        )?;
+        if let Operator::CreateTable(op) = &mut plan.operator {
+            op.binary_text_columns = binary_text_columns;
+        }
+        Ok(plan)
     }
 
     fn key_parts(
@@ -1359,6 +1378,7 @@ where
                     )?;
                     column_desc.default = Some(expr);
                 }
+                ColumnOption::Collation(_) => {}
             }
         }
 
@@ -2443,6 +2463,14 @@ impl<'a, 'parent, T: StorageTransaction, A: AsRef<[(usize, LogicalType)]>, D: Sq
                 let mut expr = self
                     .bind_expr(expr, arena)
                     .map(|expr| arena.alloc_expression(expr))?;
+                {
+                    let mut operands = std::iter::once(expr)
+                        .chain(args.iter().copied())
+                        .collect::<Vec<_>>();
+                    Binder::<T, A, D>::binary_text_operands(&mut operands, arena)?;
+                    expr = operands[0];
+                    args = operands[1..].to_vec();
+                }
                 self.coerce_comparison_operands(&mut expr, &mut args, arena)?;
                 Ok(ScalarExpression::In {
                     negated: *negated,
@@ -2489,6 +2517,13 @@ impl<'a, 'parent, T: StorageTransaction, A: AsRef<[(usize, LogicalType)]>, D: Sq
                     self.bind_expr(high, arena)
                         .map(|expr| arena.alloc_expression(expr))?,
                 ];
+                {
+                    let mut operands = [expr, bounds[0], bounds[1]];
+                    Binder::<T, A, D>::binary_text_operands(&mut operands, arena)?;
+                    let [bound_expr, low_expr, high_expr] = operands;
+                    expr = bound_expr;
+                    bounds = [low_expr, high_expr];
+                }
                 self.coerce_comparison_operands(&mut expr, &mut bounds, arena)?;
                 let [left_expr, right_expr] = bounds;
                 Ok(ScalarExpression::Between {

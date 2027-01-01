@@ -175,6 +175,20 @@ pub trait SqlDialect: Debug + Send + Sync + 'static {
     fn foreign_key_creates_index(&self) -> bool {
         false
     }
+
+    /// The collation text compares by in this dialect's statements (see
+    /// [`crate::types::collation`]); `None` (the default) compares byte-wise. Tables created
+    /// while it is active store its keys in their primary key and indexes and are marked with
+    /// its name, so a database keeps one collation for its life.
+    fn text_collation(&self) -> Option<crate::types::collation::TextCollation> {
+        None
+    }
+
+    /// Whether a column declared `COLLATE name` keeps byte-wise comparisons under
+    /// [`Self::text_collation`] (a binary or case-sensitive collation). The default: none.
+    fn is_binary_collation(&self, _name: &str) -> bool {
+        false
+    }
 }
 
 /// The types an operator or aggregate is computed in and returns, chosen by a [`SqlDialect`].
@@ -281,6 +295,8 @@ pub trait ErasedSqlDialect: Debug + Send + Sync + 'static {
     fn erased_type_visitor(&self) -> &'static dyn TypeDisplayVisitor;
     fn erased_identity_zero_generates(&self) -> bool;
     fn erased_foreign_key_creates_index(&self) -> bool;
+    fn erased_text_collation(&self) -> Option<crate::types::collation::TextCollation>;
+    fn erased_is_binary_collation(&self, name: &str) -> bool;
 }
 
 impl<D: SqlDialect> ErasedSqlDialect for D {
@@ -350,6 +366,14 @@ impl<D: SqlDialect> ErasedSqlDialect for D {
 
     fn erased_foreign_key_creates_index(&self) -> bool {
         self.foreign_key_creates_index()
+    }
+
+    fn erased_text_collation(&self) -> Option<crate::types::collation::TextCollation> {
+        self.text_collation()
+    }
+
+    fn erased_is_binary_collation(&self, name: &str) -> bool {
+        self.is_binary_collation(name)
     }
 }
 
@@ -478,6 +502,14 @@ impl SqlDialect for DynDialect {
 
     fn foreign_key_creates_index(&self) -> bool {
         self.current().erased_foreign_key_creates_index()
+    }
+
+    fn text_collation(&self) -> Option<crate::types::collation::TextCollation> {
+        self.current().erased_text_collation()
+    }
+
+    fn is_binary_collation(&self, name: &str) -> bool {
+        self.current().erased_is_binary_collation(name)
     }
 }
 
@@ -995,6 +1027,163 @@ mod tests {
             assert_eq!(ids(query(&custom, sql).await?), expected_custom, "{sql}");
         }
 
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct CaseFoldingDialect;
+
+    fn lower_key(text: &str) -> std::borrow::Cow<'_, str> {
+        if text.chars().any(char::is_uppercase) {
+            std::borrow::Cow::Owned(text.to_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(text)
+        }
+    }
+
+    impl SqlDialect for CaseFoldingDialect {
+        fn name(&self) -> &str {
+            "case_folding"
+        }
+
+        fn parse(&self, sql: &str) -> Result<Vec<Statement>, DatabaseError> {
+            GenericSqlDialect::new().parse(sql)
+        }
+
+        fn text_collation(&self) -> Option<crate::types::collation::TextCollation> {
+            Some(crate::types::collation::TextCollation::new(
+                "lower", lower_key,
+            ))
+        }
+
+        fn is_binary_collation(&self, name: &str) -> bool {
+            name.eq_ignore_ascii_case("bytes")
+        }
+    }
+
+    #[test]
+    async fn text_collation_compares_and_keys_by_fold() -> Result<(), DatabaseError> {
+        let storage = crate::storage::new_test_storage().await;
+        {
+            let mut generic = DataBaseBuilder::path(".").build_with_storage(storage.clone())?;
+            generic
+                .ddl("create table legacy(id varchar(10) primary key, n int)")
+                .await?;
+            generic
+                .run("insert into legacy values ('Smith', 1), ('smith', 2)")
+                .await?
+                .done()
+                .await?;
+        }
+
+        let mut db = DataBaseBuilder::path(".")
+            .dialect(CaseFoldingDialect)
+            .build_with_storage(storage.clone())?;
+        db.load(crate::db::CatalogKind::Table("legacy".into()))
+            .await?;
+        db.ddl(
+            "create table people(id int primary key, name varchar(20) unique, tag varchar(10) collate bytes)",
+        )
+        .await?;
+        db.run("insert into people values (1, 'Smith', 'a'), (2, 'jones', 'A')")
+            .await?
+            .done()
+            .await?;
+        let err = db
+            .run("insert into people values (3, 'SMITH', 'b')")
+            .await?
+            .done()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DatabaseError::DuplicateUniqueValue), "{err}");
+        assert_eq!(
+            query(&db, "select id from people where name = 'SMITH'").await?,
+            vec![vec![DataValue::Int32(1)]]
+        );
+        assert_eq!(
+            query(&db, "select id from people where name in ('JONES', 'x')").await?,
+            vec![vec![DataValue::Int32(2)]]
+        );
+        assert_eq!(
+            query(&db, "select 'a' = 'A', 'B' > 'a'").await?,
+            vec![vec![DataValue::Boolean(true), DataValue::Boolean(true)]]
+        );
+        assert_eq!(
+            query(&db, "select name from people order by name").await?,
+            vec![
+                vec![DataValue::from("jones".to_string())],
+                vec![DataValue::from("Smith".to_string())],
+            ]
+        );
+        assert_eq!(
+            query(&db, "select id from people where tag = 'a'").await?,
+            vec![vec![DataValue::Int32(1)]]
+        );
+        assert_eq!(
+            query(&db, "select tag from people order by tag").await?,
+            vec![
+                vec![DataValue::from("A".to_string())],
+                vec![DataValue::from("a".to_string())],
+            ]
+        );
+        assert_eq!(
+            query(
+                &db,
+                "select upper(name), count(*) from people group by upper(name) order by 1"
+            )
+            .await?,
+            vec![
+                vec![DataValue::from("JONES".to_string()), DataValue::Int64(1)],
+                vec![DataValue::from("SMITH".to_string()), DataValue::Int64(1)],
+            ]
+        );
+        db.ddl("create table dup(id int primary key, t varchar(10))")
+            .await?;
+        db.run("insert into dup values (1, 'x'), (2, 'X'), (3, 'y')")
+            .await?
+            .done()
+            .await?;
+        assert_eq!(
+            query(&db, "select count(distinct t) from dup").await?,
+            vec![vec![DataValue::Int64(2)]]
+        );
+        assert_eq!(
+            query(&db, "select n from legacy order by n").await?,
+            vec![vec![DataValue::Int32(1)], vec![DataValue::Int32(2)]]
+        );
+        assert_eq!(
+            query(&db, "select n from legacy where id = 'smith'").await?,
+            vec![vec![DataValue::Int32(2)]]
+        );
+
+        let mut reopened = DataBaseBuilder::path(".")
+            .dialect(CaseFoldingDialect)
+            .build_with_storage(storage.clone())?;
+        reopened
+            .load(crate::db::CatalogKind::Table("people".into()))
+            .await?;
+        assert_eq!(
+            query(&reopened, "select id from people where name = 'smith'").await?,
+            vec![vec![DataValue::Int32(1)]]
+        );
+        let err = reopened
+            .run("insert into people values (4, 'smith', 'c')")
+            .await?
+            .done()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DatabaseError::DuplicateUniqueValue), "{err}");
+
+        let mut generic = DataBaseBuilder::path(".").build_with_storage(storage)?;
+        generic
+            .load(crate::db::CatalogKind::Table("people".into()))
+            .await?;
+        let err = generic
+            .run("select id from people")
+            .await
+            .err()
+            .expect("folded table must fail without its collation");
+        assert!(err.to_string().contains("lower"), "{err}");
         Ok(())
     }
 

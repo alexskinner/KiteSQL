@@ -355,6 +355,13 @@ impl Lower<'_> {
                         ColumnOption::ForeignKey(foreign_key) => ast::ColumnOption::ForeignKey(
                             Box::new(self.foreign_key_constraint(foreign_key, option.name)?),
                         ),
+                        ColumnOption::Collation(name) => {
+                            let mut parts = self.object_name(name)?.0;
+                            let ident = parts
+                                .pop()
+                                .ok_or_else(|| unsupported("empty COLLATE name".to_string()))?;
+                            ast::ColumnOption::Collation(ident)
+                        }
                         ColumnOption::DialectSpecific(tokens)
                             if matches!(
                                 tokens.as_slice(),

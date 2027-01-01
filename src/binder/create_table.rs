@@ -48,6 +48,7 @@ impl<T: StorageTransaction, A: AsRef<[(usize, LogicalType)]>, D: SqlDialect>
                 indexes,
                 checks,
                 foreign_keys,
+                binary_text_columns: Vec::new(),
                 if_not_exists,
             }),
             Childrens::None,

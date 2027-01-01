@@ -923,6 +923,7 @@ impl<S: Storage, D: SqlDialect> State<S, D> {
         ) -> Result<LogicalPlan, DatabaseError>,
     {
         let mut arena = PlanArena::new(self.table_arena());
+        crate::types::collation::begin_statement(self.dialect().text_collation());
         let mut binder = Binder::new(
             BinderContext::new(
                 self.names(),
@@ -1016,6 +1017,7 @@ impl<S: Storage, D: SqlDialect> State<S, D> {
         let arena = table_arena.borrow();
         let table_cache = &arena.tables;
         let mut plan_arena = PlanArena::new(table_arena);
+        crate::types::collation::begin_statement(dialect.text_collation());
         let mut binder = Binder::new(
             BinderContext::new(
                 &arena.names,

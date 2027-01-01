@@ -77,6 +77,9 @@ pub struct CreateTableOperator {
     pub indexes: Vec<IndexDef>,
     pub checks: Vec<CheckDef>,
     pub foreign_keys: Vec<ForeignKeyDef>,
+    /// Text columns declared with a byte-wise collation (see
+    /// `SqlDialect::is_binary_collation`): they compare byte-wise under the text collation.
+    pub binary_text_columns: Vec<String>,
     pub if_not_exists: bool,
 }
 
