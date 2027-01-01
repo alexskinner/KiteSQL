@@ -15,7 +15,7 @@
 use crate::catalog::table::DmlTable;
 use crate::catalog::{ColumnRef, TableId};
 use crate::errors::DatabaseError;
-use crate::execution::dml::foreign_key::{check_children, check_parents, ParentChange};
+use crate::execution::dml::foreign_key::{check_children, check_parents, run_actions, ParentChange};
 use crate::execution::dml::{write_index_entries, IndexWrite};
 #[cfg(feature = "spill")]
 use crate::execution::spill::SpillVec;
@@ -130,6 +130,10 @@ impl<'a, T: StorageTransaction + 'a> ExecutorNode<'a, T> for Insert<'a> {
             *identity_zero_generates,
         )
         .await?;
+        let mut cascaded = Vec::new();
+        let mut set_tables = Vec::new();
+        let mut changes = Vec::new();
+        let mut row = TupleImpl::default();
 
         while input.next_tuple(arena, plan_arena).await? {
             tuple.clear();
@@ -175,7 +179,7 @@ impl<'a, T: StorageTransaction + 'a> ExecutorNode<'a, T> for Insert<'a> {
                         catalog,
                         catalog.referenced_by(),
                         &old,
-                        ParentChange::Update(&*tuple, None),
+                        ParentChange::Update(&*tuple, Some(&mut cascaded)),
                     )
                     .await?;
                     write_index_entries(
@@ -212,6 +216,15 @@ impl<'a, T: StorageTransaction + 'a> ExecutorNode<'a, T> for Insert<'a> {
                     *is_overwrite,
                 )
                 .await?;
+            run_actions(
+                arena,
+                plan_arena,
+                &mut cascaded,
+                &mut set_tables,
+                &mut changes,
+                &mut row,
+            )
+            .await?;
             inserted_count += 1;
             if *return_rows {
                 #[cfg(feature = "spill")]

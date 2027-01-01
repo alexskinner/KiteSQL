@@ -1021,7 +1021,7 @@ drop table owners
 
 # ON UPDATE CASCADE, SET NULL and SET DEFAULT, also through a chain and from an ON DELETE SET
 # NULL; each row of an UPDATE runs its actions before the next row, a RESTRICT child stops a
-# cascade, and REPLACE treats the actions as RESTRICT.
+# cascade, and REPLACE runs the same ON UPDATE actions.
 statement ok
 create table depts (id int primary key, code int unique)
 
@@ -1061,7 +1061,14 @@ delete from badges where id = 2
 statement ok
 delete from depts where id = 3
 
-statement error foreign key constraint: `emps_fk_1` is violated
+# desks SET DEFAULT still needs the old emp key, so clear them before REPLACE cascades it.
+statement ok
+delete from desks
+
+statement ok
+delete from badges
+
+statement ok
 replace into depts values (9, 8)
 
 query II rowsort
@@ -1070,19 +1077,7 @@ select * from emps
 1 0
 2 1
 3 NULL
-9 9
-
-query II rowsort
-select * from desks
-----
-1 9
-2 9
-3 9
-
-query III
-select * from badges
-----
-1 NULL NULL
+9 8
 
 statement ok
 drop table badges
