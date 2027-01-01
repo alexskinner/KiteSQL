@@ -130,7 +130,8 @@ decimal_binary!(
     decimal_divide_binary_eval,
     |v1: &rust_decimal::Decimal, v2: &rust_decimal::Decimal| {
         if v2.is_zero() {
-            return Err(DatabaseError::InvalidValue("division by zero".into()));
+            crate::diagnostics::division_by_zero()?;
+            return Ok(DataValue::Null);
         }
         v1.checked_div(*v2)
             .map(DataValue::Decimal)
@@ -166,6 +167,7 @@ decimal_binary!(
     |v1: &rust_decimal::Decimal, v2: &rust_decimal::Decimal| {
         // Remainder by zero is NULL, as for integers.
         if v2.is_zero() {
+            crate::diagnostics::modulo_by_zero();
             return Ok(DataValue::Null);
         }
         v1.checked_rem(*v2)

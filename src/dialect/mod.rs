@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::ast::Statement;
+use crate::diagnostics::{Diagnostic, StatementPolicy};
 use crate::errors::DatabaseError;
 use crate::expression::agg::AggKind;
 #[cfg(feature = "parser")]
@@ -175,6 +176,20 @@ pub trait SqlDialect: Debug + Send + Sync + 'static {
     fn foreign_key_creates_index(&self) -> bool {
         false
     }
+
+    /// Evaluation choices for `statement`, installed when it is parsed: which failures become
+    /// warnings instead of errors.
+    ///
+    /// The default policy keeps every case as it is today, so nothing is ever recorded.
+    fn statement_policy(&self, _statement: &Statement) -> StatementPolicy {
+        StatementPolicy::default()
+    }
+
+    /// Maps a diagnostic core raised to this dialect's level, code and wording; `None`
+    /// drops it. The default keeps it as raised, with code 0.
+    fn map_diagnostic(&self, diagnostic: Diagnostic) -> Option<Diagnostic> {
+        Some(diagnostic)
+    }
 }
 
 /// The types an operator or aggregate is computed in and returns, chosen by a [`SqlDialect`].
@@ -281,6 +296,8 @@ pub trait ErasedSqlDialect: Debug + Send + Sync + 'static {
     fn erased_type_visitor(&self) -> &'static dyn TypeDisplayVisitor;
     fn erased_identity_zero_generates(&self) -> bool;
     fn erased_foreign_key_creates_index(&self) -> bool;
+    fn erased_statement_policy(&self, statement: &Statement) -> StatementPolicy;
+    fn erased_map_diagnostic(&self, diagnostic: Diagnostic) -> Option<Diagnostic>;
 }
 
 impl<D: SqlDialect> ErasedSqlDialect for D {
@@ -350,6 +367,14 @@ impl<D: SqlDialect> ErasedSqlDialect for D {
 
     fn erased_foreign_key_creates_index(&self) -> bool {
         self.foreign_key_creates_index()
+    }
+
+    fn erased_statement_policy(&self, statement: &Statement) -> StatementPolicy {
+        self.statement_policy(statement)
+    }
+
+    fn erased_map_diagnostic(&self, diagnostic: Diagnostic) -> Option<Diagnostic> {
+        self.map_diagnostic(diagnostic)
     }
 }
 
@@ -479,6 +504,14 @@ impl SqlDialect for DynDialect {
     fn foreign_key_creates_index(&self) -> bool {
         self.current().erased_foreign_key_creates_index()
     }
+
+    fn statement_policy(&self, statement: &Statement) -> StatementPolicy {
+        self.current().erased_statement_policy(statement)
+    }
+
+    fn map_diagnostic(&self, diagnostic: Diagnostic) -> Option<Diagnostic> {
+        self.current().erased_map_diagnostic(diagnostic)
+    }
 }
 
 #[cfg(all(test, feature = "parser", not(target_arch = "wasm32")))]
@@ -541,6 +574,129 @@ mod tests {
         }
         iter.done().await?;
         Ok(rows)
+    }
+
+    #[derive(Debug)]
+    struct WarningDialect;
+
+    impl SqlDialect for WarningDialect {
+        fn name(&self) -> &str {
+            "warning"
+        }
+
+        fn parse(&self, sql: &str) -> Result<Vec<Statement>, DatabaseError> {
+            GenericSqlDialect::new().parse(sql)
+        }
+
+        fn statement_policy(&self, statement: &Statement) -> StatementPolicy {
+            match statement {
+                Statement::Query(_) => StatementPolicy {
+                    division_by_zero: crate::diagnostics::DivisionByZero::NullWithWarning,
+                    lenient_numeric_strings: true,
+                },
+                _ => StatementPolicy::default(),
+            }
+        }
+
+        fn map_diagnostic(&self, mut diagnostic: Diagnostic) -> Option<Diagnostic> {
+            diagnostic.code = match &diagnostic.kind {
+                crate::diagnostics::DiagnosticKind::DivisionByZero => 1365,
+                crate::diagnostics::DiagnosticKind::TruncatedNumber { .. } => 1292,
+                crate::diagnostics::DiagnosticKind::DataTruncated { .. } => 1265,
+                _ => return Some(diagnostic),
+            };
+            Some(diagnostic)
+        }
+    }
+
+    #[test]
+    async fn statement_policy_turns_division_by_zero_into_warnings() -> Result<(), DatabaseError> {
+        let sql = "select 1 / 0, 5 % 0, cast(1 as double) / 0, cast(1 as double) % 0";
+
+        let db = DataBaseBuilder::path(".")
+            .dialect(WarningDialect)
+            .build_in_memory()
+            .await?;
+        assert_eq!(query(&db, sql).await?, vec![vec![DataValue::Null; 4]]);
+        let diagnostics = db.take_diagnostics();
+        assert_eq!(diagnostics.len(), 4);
+        assert!(diagnostics.iter().all(|diagnostic| {
+            diagnostic.code == 1365
+                && diagnostic.level == crate::diagnostics::DiagnosticLevel::Warning
+                && diagnostic.kind == crate::diagnostics::DiagnosticKind::DivisionByZero
+        }));
+        assert!(db.take_diagnostics().is_empty());
+        // Each statement starts with no diagnostics.
+        query(&db, "select 1 / 0").await?;
+        query(&db, "select 1").await?;
+        assert!(db.take_diagnostics().is_empty());
+
+        // The default policy keeps today's results and raises nothing.
+        let generic = DataBaseBuilder::path(".").build_in_memory().await?;
+        assert!(query(&generic, "select 1 / 0").await.is_err());
+        let rows = query(&generic, "select 5 % 0, cast(1 as double) / 0").await?;
+        assert_eq!(rows[0][0], DataValue::Null);
+        assert_eq!(rows[0][1], DataValue::Float64(f64::INFINITY.into()));
+        assert!(generic.take_diagnostics().is_empty());
+        Ok(())
+    }
+
+    #[cfg(feature = "decimal")]
+    #[test]
+    async fn statement_policy_covers_decimal_and_truncation() -> Result<(), DatabaseError> {
+        let mut db = DataBaseBuilder::path(".")
+            .dialect(WarningDialect)
+            .build_in_memory()
+            .await?;
+        assert_eq!(
+            query(
+                &db,
+                "select cast(1 as decimal) / cast(0 as decimal), cast(5 as decimal) % cast(0 as decimal)"
+            )
+            .await?,
+            vec![vec![DataValue::Null; 2]]
+        );
+        assert_eq!(db.take_diagnostics().len(), 2);
+        assert_eq!(
+            query(&db, "select cast('12abc' as bigint)").await?,
+            vec![vec![DataValue::Int64(12)]]
+        );
+        let truncated = db.take_diagnostics();
+        assert_eq!(truncated.len(), 1);
+        assert_eq!(truncated[0].code, 1292);
+        assert_eq!(
+            truncated[0].message,
+            "truncated incorrect INTEGER value: '12abc'"
+        );
+
+        db.ddl("create table t (id int primary key, d decimal(4, 2), n int)")
+            .await?;
+        // Writes keep the errors under the default policy for non-queries.
+        assert!(match db.run("insert into t values (1, 1, 1 / 0)").await {
+            Ok(result) => result.done().await.is_err(),
+            Err(_) => true,
+        });
+        assert!(match db.run("insert into t values (1, 1, '12abc')").await {
+            Ok(result) => result.done().await.is_err(),
+            Err(_) => true,
+        });
+        db.run("insert into t values (1, 1.234, 0), (2, 1.5, 0)")
+            .await?
+            .done()
+            .await?;
+        let notes = db.take_diagnostics();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].code, 1265);
+        assert_eq!(notes[0].level, crate::diagnostics::DiagnosticLevel::Note);
+        assert_eq!(notes[0].message, "data truncated for column 'd' at row 1");
+
+        let generic = DataBaseBuilder::path(".").build_in_memory().await?;
+        assert!(
+            query(&generic, "select cast(1 as decimal) / cast(0 as decimal)")
+                .await
+                .is_err()
+        );
+        Ok(())
     }
 
     #[test]
