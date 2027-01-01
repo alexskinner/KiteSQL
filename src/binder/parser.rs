@@ -1087,16 +1087,6 @@ where
                 .ok_or(DatabaseError::TableNotFound)?;
             Some(parent)
         };
-        if parent.is_none()
-            && matches!(
-                foreign_key.on_update,
-                ForeignKeyAction::SetNull | ForeignKeyAction::SetDefault
-            )
-        {
-            return Err(DatabaseError::UnsupportedStmt(format!(
-                "foreign key `{name}`: ON UPDATE SET NULL and SET DEFAULT on a self reference"
-            )));
-        }
         let columns = column.map_or(foreign_key.columns.as_slice(), slice::from_ref);
         let parent_columns = foreign_key.referred_columns.as_slice();
         let index = match &foreign_key.index_name {

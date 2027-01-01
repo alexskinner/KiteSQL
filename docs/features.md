@@ -268,7 +268,7 @@ If `unsafe_txdb_checkpoint` is not enabled, `build_rocksdb()` returns an explici
   - A child row needs its parent row unless a key column is NULL.
   - `ON DELETE`: `RESTRICT` / `NO ACTION` (the default) rejects deleting a referenced parent row, `CASCADE` deletes the children as well, and `SET NULL` / `SET DEFAULT` set the child key, which cannot be in the primary key.
   - `ON UPDATE`, run when UPDATE changes a referenced parent key: `RESTRICT` / `NO ACTION` (the default) rejects the change, `CASCADE` gives the children the new key, and `SET NULL` / `SET DEFAULT` set the child key as in `ON DELETE`. None of them can change a child primary key column. REPLACE treats them as `RESTRICT`.
-  - Self-referencing foreign keys support `ON UPDATE CASCADE` between distinct rows. An update that leaves a row referencing its own old key fails. Self-referencing `ON UPDATE SET NULL` and `SET DEFAULT` are unsupported.
+  - Self-referencing foreign keys support `ON UPDATE CASCADE`, `SET NULL` and `SET DEFAULT` between distinct rows. An update that leaves a row referencing its own old key fails.
   - `MATCH FULL` and `DEFERRABLE` are not supported.
 
 ### Supports index type
