@@ -154,41 +154,7 @@ impl<'a, T: StorageTransaction + 'a> ExecutorNode<'a, T> for Insert<'a> {
                 &*tuple,
             )));
             if *is_overwrite {
-                let tuple_id = tuple.pk().ok_or(DatabaseError::PrimaryKeyNotFound)?;
-                let mut old = Tuple::new(None, Vec::with_capacity(table.columns_len));
-                let (transaction, table_codec) = arena.transaction_codec_mut();
-                if transaction
-                    .get_tuple_by_id_into(
-                        table_codec,
-                        table.table_id,
-                        tuple_id,
-                        &table.serializers,
-                        table.columns_len,
-                        &mut old,
-                    )
-                    .await?
-                {
-                    let old = TupleImpl::from(old);
-                    check_children(
-                        arena,
-                        plan_arena,
-                        catalog,
-                        catalog.referenced_by(),
-                        &old,
-                        ParentChange::Update(&*tuple, None),
-                    )
-                    .await?;
-                    write_index_entries(
-                        arena,
-                        plan_arena,
-                        IndexWrite::Remove,
-                        table.table_id,
-                        &table.indexes,
-                        &old,
-                        tuple_id,
-                    )
-                    .await?;
-                }
+                remove_existing_for_overwrite(arena, plan_arena, table, catalog, &*tuple).await?;
             }
             let tuple_id = tuple.pk().ok_or(DatabaseError::PrimaryKeyNotFound)?;
             write_index_entries(
@@ -245,6 +211,56 @@ impl Insert<'_> {
         }
         Ok(())
     }
+}
+
+#[maybe_async]
+async fn remove_existing_for_overwrite<'a, T, M>(
+    arena: &mut ExecContext<'_, 'a, '_, T>,
+    plan_arena: &M,
+    table: &DmlTable,
+    catalog: &crate::catalog::TableCatalog,
+    tuple: &TupleImpl,
+) -> Result<(), DatabaseError>
+where
+    T: StorageTransaction + 'a,
+    M: MetaArena + 'a,
+{
+    let tuple_id = tuple.pk().ok_or(DatabaseError::PrimaryKeyNotFound)?;
+    let mut old = Tuple::new(None, Vec::with_capacity(table.columns_len));
+    let (transaction, table_codec) = arena.transaction_codec_mut();
+    if !transaction
+        .get_tuple_by_id_into(
+            table_codec,
+            table.table_id,
+            tuple_id,
+            &table.serializers,
+            table.columns_len,
+            &mut old,
+        )
+        .await?
+    {
+        return Ok(());
+    }
+    let old = TupleImpl::from(old);
+    check_children(
+        arena,
+        plan_arena,
+        catalog,
+        catalog.referenced_by(),
+        &old,
+        ParentChange::Update(tuple, None),
+    )
+    .await?;
+    write_index_entries(
+        arena,
+        plan_arena,
+        IndexWrite::Remove,
+        table.table_id,
+        &table.indexes,
+        &old,
+        tuple_id,
+    )
+    .await
 }
 
 pub(crate) struct Identity {
