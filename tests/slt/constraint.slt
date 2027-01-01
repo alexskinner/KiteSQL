@@ -434,14 +434,26 @@ create table bad (u int primary key default 1 references users(id) on delete set
 statement error foreign key `bad_fk_1`: SET NULL cannot set primary key column `u`
 create table bad (u int primary key references users(id) on update set null)
 
-statement error foreign key `bad_fk_1`: ON UPDATE CASCADE cannot set primary key column `u`
-create table bad (u int primary key references users(id) on update cascade)
+statement ok
+create table pk_cascade (u int primary key references users(id) on update cascade)
 
-statement error foreign key `bad_fk_1`: SET DEFAULT cannot set primary key column `u`
-create table bad (u int primary key default 1 references users(id) on update set default)
+statement ok
+drop table pk_cascade
 
-statement error ON UPDATE CASCADE cannot set primary key column `id`
-alter table orders add foreign key (id) references users(id) on update cascade
+statement ok
+create table pk_default (u int primary key default 1 references users(id) on update set default)
+
+statement ok
+drop table pk_default
+
+statement ok
+create table pk_alter (id int primary key)
+
+statement ok
+alter table pk_alter add foreign key (id) references users(id) on update cascade
+
+statement ok
+drop table pk_alter
 
 statement error an index name in FOREIGN KEY is not supported
 create table bad (id int primary key, u int, foreign key bad_u (u) references users(id), index (u))
@@ -1125,3 +1137,59 @@ drop table links
 
 statement ok
 drop table nodes
+
+# ON UPDATE CASCADE and SET DEFAULT may rewrite a child primary key, including a composite
+# key that leads with the foreign key.
+statement ok
+create table orders_pk (id int primary key)
+
+statement ok
+create table order_line (order_id int references orders_pk(id) on update cascade, line_no int, primary key (order_id, line_no))
+
+statement ok
+insert into orders_pk values (1), (2)
+
+statement ok
+insert into order_line values (1, 1), (1, 2), (2, 1)
+
+statement ok
+update orders_pk set id = 10 where id = 1
+
+query II rowsort
+select * from order_line
+----
+10 1
+10 2
+2 1
+
+statement ok
+drop table order_line
+
+statement ok
+drop table orders_pk
+
+statement ok
+create table keys (id int primary key)
+
+statement ok
+create table keyed (id int primary key default 1 references keys(id) on update set default)
+
+statement ok
+insert into keys values (1), (2)
+
+statement ok
+insert into keyed values (2)
+
+statement ok
+update keys set id = 20 where id = 2
+
+query I
+select * from keyed
+----
+1
+
+statement ok
+drop table keyed
+
+statement ok
+drop table keys

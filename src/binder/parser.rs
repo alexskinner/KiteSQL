@@ -1176,21 +1176,20 @@ where
             let id = child_column
                 .id()
                 .ok_or_else(|| DatabaseError::column_not_found(column.to_string()))?;
-            if foreign_key.on_update == ForeignKeyAction::Cascade
-                && child_column.desc().is_primary()
-            {
-                return Err(DatabaseError::InvalidValue(format!(
-                    "foreign key `{name}`: ON UPDATE CASCADE cannot set primary key column `{}`",
-                    child_column.name()
-                )));
-            }
-            for action in [foreign_key.on_delete, foreign_key.on_update] {
+            for (on_update, action) in [
+                (false, foreign_key.on_delete),
+                (true, foreign_key.on_update),
+            ] {
                 let sets = match action {
                     ForeignKeyAction::SetNull => "SET NULL",
                     ForeignKeyAction::SetDefault => "SET DEFAULT",
                     ForeignKeyAction::Restrict | ForeignKeyAction::Cascade => continue,
                 };
-                if child_column.desc().is_primary() {
+                // ON UPDATE CASCADE and SET DEFAULT may rewrite a child primary key through
+                // update_row; SET NULL and every ON DELETE rewrite may not.
+                if child_column.desc().is_primary()
+                    && !(on_update && action == ForeignKeyAction::SetDefault)
+                {
                     return Err(DatabaseError::InvalidValue(format!(
                         "foreign key `{name}`: {sets} cannot set primary key column `{}`",
                         child_column.name()

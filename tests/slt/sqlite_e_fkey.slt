@@ -1224,36 +1224,36 @@ drop table t0
 # e_fkey-63.1.2 and e_fkey-63.1.4 fail a chain deeper than SQLite's trigger depth; KiteSQL
 # cascades with a loop, so a deep chain needs no limit.
 
-# e_fkey-63.2: the same for ON UPDATE CASCADE.
+# e_fkey-63.2: the same for ON UPDATE CASCADE, including when the child key is its primary key.
 statement ok
 create table t0 (a int primary key)
 
 statement ok
-create table t1 (a int primary key, b int unique references t0 on update cascade)
+create table t1 (a int primary key references t0 on update cascade)
 
 statement ok
-create table t2 (a int primary key, b int unique references t1(b) on update cascade)
+create table t2 (a int primary key references t1 on update cascade)
 
 statement ok
-create table t3 (a int primary key, b int references t2(b) on update cascade, index (b))
+create table t3 (a int primary key references t2 on update cascade)
 
 statement ok
 insert into t0 values (1)
 
 statement ok
-insert into t1 values (1, 1)
+insert into t1 values (1)
 
 statement ok
-insert into t2 values (1, 1)
+insert into t2 values (1)
 
 statement ok
-insert into t3 values (1, 1)
+insert into t3 values (1)
 
 statement ok
 update t0 set a = 2
 
 query IIII
-select (select a from t0), (select b from t1), (select b from t2), (select b from t3)
+select (select a from t0), (select a from t1), (select a from t2), (select a from t3)
 ----
 2 2 2 2
 
